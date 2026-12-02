@@ -150,7 +150,7 @@ pub fn RingBuffer(comptime T: type) type {
             return item;
         }
 
-        pub fn len(self: *Self) usize {
+        pub fn len(self: *const Self) usize {
             return self.head.load(.acquire) -% self.tail.load(.acquire);
         }
 
@@ -317,6 +317,193 @@ test "audio arena bump and reset" {
     arena.reset();
     try std.testing.expectEqual(@as(usize, 0), arena.usedBytes());
     try std.testing.expect(arena.allocBytes(64, 8) != null);
+}
+
+/// A bounded wait/notify queue wrapping `RingBuffer` (Fix 7).
+/// The ring itself is SPSC and its push/pop return false/null
+/// when full/empty; this wrapper adds one mutex plus two
+/// conditions, so producers wait while full and consumers wait
+/// while empty instead of spinning or dropping — and the same
+/// mutex makes it safe for multiple producers/consumers. `close`
+/// wakes every waiter: pushes after close fail with
+/// `error.QueueClosed`, pops drain what is queued and then return
+/// null. Used for the engine's audio rings and the server's
+/// connection queue.
+pub fn BoundedQueue(comptime T: type) type {
+    return struct {
+        ring: RingBuffer(T),
+        io: std.Io,
+        mu: std.Io.Mutex = .init,
+        not_full: std.Io.Condition = .init,
+        not_empty: std.Io.Condition = .init,
+        closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        const Self = @This();
+
+        pub fn init(alloc: std.mem.Allocator, io: std.Io, cap: usize) !Self {
+            return .{
+                .ring = try RingBuffer(T).init(alloc, cap),
+                .io = io,
+            };
+        }
+
+        pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
+            self.ring.deinit(alloc);
+            self.* = undefined;
+        }
+
+        /// Push, waiting while the queue is full (backpressure).
+        /// Fails with `error.QueueClosed` once the queue is closed.
+        pub fn push(self: *Self, item: T) !void {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            while (self.ring.len() >= self.ring.capacity()) {
+                if (self.closed.load(.acquire)) return error.QueueClosed;
+                self.not_full.wait(self.io, &self.mu) catch return error.Canceled;
+            }
+            if (self.closed.load(.acquire)) return error.QueueClosed;
+            _ = self.ring.push(item);
+            self.not_empty.signal(self.io);
+        }
+
+        /// Push without waiting: false when the queue is full or
+        /// closed. The audio path uses this — a capture thread must
+        /// never block on a full ring.
+        pub fn tryPush(self: *Self, item: T) bool {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            if (self.closed.load(.acquire)) return false;
+            if (!self.ring.push(item)) return false;
+            self.not_empty.signal(self.io);
+            return true;
+        }
+
+        /// Pop, waiting while the queue is empty. Returns null
+        /// once the queue is closed and drained.
+        pub fn pop(self: *Self) ?T {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            while (self.ring.len() == 0) {
+                if (self.closed.load(.acquire)) return null;
+                self.not_empty.wait(self.io, &self.mu) catch return null;
+            }
+            const item = self.ring.pop().?;
+            self.not_full.signal(self.io);
+            return item;
+        }
+
+        /// Pop without waiting: null when the queue is empty.
+        pub fn tryPop(self: *Self) ?T {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            const item = self.ring.pop() orelse return null;
+            self.not_full.signal(self.io);
+            return item;
+        }
+
+        /// Close the queue and wake every waiter. Idempotent.
+        /// Queued items still pop out; new pushes fail.
+        pub fn close(self: *Self) void {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            self.closed.store(true, .release);
+            self.not_full.broadcast(self.io);
+            self.not_empty.broadcast(self.io);
+        }
+
+        pub fn len(self: *const Self) usize {
+            return self.ring.len();
+        }
+
+        pub fn capacity(self: *const Self) usize {
+            return self.ring.capacity();
+        }
+
+        pub fn isFull(self: *const Self) bool {
+            return self.len() >= self.capacity();
+        }
+
+        pub fn isEmpty(self: *const Self) bool {
+            return self.len() == 0;
+        }
+    };
+}
+
+test "bounded queue blocks the producer while full and resumes on pop" {
+    const alloc = std.testing.allocator;
+    var q = try BoundedQueue(u32).init(alloc, std.testing.io, 2);
+    defer q.deinit(alloc);
+    try q.push(1);
+    try q.push(2);
+    try std.testing.expect(q.isFull());
+    // A producer thread pushes a third item: it must block until
+    // the main thread pops one.
+    const Producer = struct {
+        q: *BoundedQueue(u32),
+        started_ns: i64 = 0,
+        ended_ns: i64 = 0,
+        fn nowNs() i64 {
+            const ts = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            return @intCast(ts.raw.nanoseconds);
+        }
+        fn run(self: *@This()) void {
+            self.started_ns = nowNs();
+            self.q.push(3) catch {};
+            self.ended_ns = nowNs();
+        }
+    };
+    var producer = Producer{ .q = &q };
+    const thread = try std.Thread.spawn(.{}, Producer.run, .{&producer});
+    // Give the producer time to start and block on the full queue.
+    std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
+    const popped_at = Producer.nowNs();
+    try std.testing.expectEqual(@as(?u32, 1), q.tryPop());
+    thread.join();
+    // The push started before the pop and finished after it: it
+    // was blocked across the pop, not just slow to start.
+    try std.testing.expect(producer.started_ns < popped_at);
+    try std.testing.expect(producer.ended_ns > popped_at);
+    try std.testing.expectEqual(@as(?u32, 2), q.tryPop());
+    try std.testing.expectEqual(@as(?u32, 3), q.tryPop());
+    try std.testing.expect(q.tryPop() == null);
+}
+
+test "bounded queue pop waits while empty and returns the pushed item" {
+    const alloc = std.testing.allocator;
+    var q = try BoundedQueue(u32).init(alloc, std.testing.io, 2);
+    defer q.deinit(alloc);
+    const Consumer = struct {
+        q: *BoundedQueue(u32),
+        got: ?u32 = null,
+        fn run(self: *@This()) void {
+            self.got = self.q.pop();
+        }
+    };
+    var consumer = Consumer{ .q = &q };
+    const thread = try std.Thread.spawn(.{}, Consumer.run, .{&consumer});
+    std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
+    try q.push(42);
+    thread.join();
+    try std.testing.expectEqual(@as(?u32, 42), consumer.got);
+}
+
+test "bounded queue tryPush fails when full, tryPop is null when empty, close drains" {
+    const alloc = std.testing.allocator;
+    var q = try BoundedQueue(u32).init(alloc, std.testing.io, 2);
+    defer q.deinit(alloc);
+    try std.testing.expect(q.tryPop() == null);
+    try std.testing.expect(q.tryPush(1));
+    try std.testing.expect(q.tryPush(2));
+    try std.testing.expect(!q.tryPush(3)); // full
+    try std.testing.expectEqual(@as(usize, 2), q.len());
+    q.close();
+    try std.testing.expectError(error.QueueClosed, q.push(4));
+    try std.testing.expect(!q.tryPush(4));
+    // Close drains: the queued items still pop out.
+    try std.testing.expectEqual(@as(?u32, 1), q.pop());
+    try std.testing.expectEqual(@as(?u32, 2), q.pop());
+    try std.testing.expect(q.pop() == null); // closed and empty
+    try std.testing.expect(q.tryPop() == null);
 }
 
 test "audio arena allocator: bump alloc, free reclaims only the last, reset reclaims all" {

@@ -232,6 +232,13 @@ pub const SentenceChunker = struct {
     alloc: std.mem.Allocator,
     buf: std.ArrayList(u8) = .empty,
 
+    /// Cap on the un-emitted tail (Fix 7): a brain that streams
+    /// without a sentence boundary must not grow this without
+    /// bound. The cap is checked after each feed drains what it
+    /// can, so long replies made of many sentences stream fine —
+    /// only a runaway tail trips it.
+    pub const max_buffer_bytes: usize = 64 * 1024;
+
     pub fn init(alloc: std.mem.Allocator) SentenceChunker {
         return .{ .alloc = alloc };
     }
@@ -263,6 +270,12 @@ pub const SentenceChunker = struct {
                 defer self.alloc.free(s);
                 try on_sentence(ctx, s);
             }
+        }
+        if (self.buf.items.len > max_buffer_bytes) {
+            // Runaway tail: drop it (frees the memory) and fail
+            // the turn rather than growing without bound.
+            self.buf.clearAndFree(self.alloc);
+            return error.TooLarge;
         }
     }
 
@@ -543,17 +556,17 @@ pub const Conversation = struct {
             self.tts_busy = true;
             self.tts_cond.broadcast(self.io);
             self.tts_mu.unlock(self.io);
-            self.speakSentence(sentence) catch |err| {
-                // Cancelled stops the queue (Fix 6 refines this
-                // with the atomic flag + streamReset). Any other
-                // error is already counted inside speakSentence
-                // (Fix 8), except an allocation failure — count it
-                // skipped rather than losing it silently.
-                if (err == error.Cancelled) {
-                    self.tts_stop.store(true, .release);
-                } else {
-                    self.turn_skipped += 1;
-                }
+            self.speakSentence(sentence) catch {
+                // The sentence did not speak (cancelled, or a
+                // failure speakSentence already counted): count it
+                // skipped. Do NOT stop the queue here: a barge-in
+                // cancel is not the end of the turn — the follow-up
+                // leg still needs the worker. The loop-top cancel
+                // check (below) drops the stale queue when the
+                // cancel is still set, and discardTtsQueue drops
+                // it from the turn path; either way a stale
+                // sentence never speaks after the interruption.
+                self.turn_skipped += 1;
             };
             self.alloc.free(sentence);
             self.ttsSentenceDone();
@@ -735,11 +748,19 @@ pub const Conversation = struct {
         }
     }
 
+    /// Cap on the accumulated reply text (Fix 7): the full reply
+    /// is kept for the caller and history, but a brain that never
+    /// stops streaming must not grow it without bound. Checked
+    /// before appending each chunk.
+    pub const max_reply_bytes: usize = 64 * 1024;
+
     /// One brain chunk: accumulate it, echo it, feed the sentence
-    /// chunker. Returns `error.Cancelled` when a barge-in fired.
+    /// chunker. Returns `error.Cancelled` when a barge-in fired,
+    /// `error.TooLarge` when the reply passes the cap.
     fn onBrainChunk(ctx: *anyopaque, chunk: []const u8) anyerror!void {
         const self: *Conversation = @ptrCast(@alignCast(ctx));
         if (self.isCancelled()) return error.Cancelled;
+        if (self.reply_buf.items.len + chunk.len > max_reply_bytes) return error.TooLarge;
         try self.reply_buf.appendSlice(self.alloc, chunk);
         if (self.echo) |w| {
             try w.writeAll(chunk);
@@ -1257,6 +1278,78 @@ test "cancel stops the tts worker from speaking further sentences" {
     try std.testing.expectEqual(@as(usize, 1), timing.tts_count);
     try std.testing.expectEqual(@as(u32, 1), result.sentences_spoken);
     try std.testing.expectEqual(@as(u32, 2), result.sentences_skipped);
+}
+
+test "sentence chunker tail stays bounded even on a 70 KiB run without a boundary" {
+    const alloc = std.testing.allocator;
+    const Counter = struct {
+        count: usize = 0,
+        fn onSentence(ctx: *anyopaque, sentence: []const u8) anyerror!void {
+            _ = sentence;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+        }
+    };
+    // 70 KiB with no sentence boundary: the long-run cut (200
+    // chars) splits it into sentences as it goes, so the tail
+    // never grows — the 64 KiB cap in feed is defense-in-depth
+    // for that invariant, not the mechanism that enforces it.
+    {
+        var chunker = SentenceChunker.init(alloc);
+        defer chunker.deinit();
+        var counter = Counter{};
+        const big = try alloc.alloc(u8, 70 * 1024);
+        defer alloc.free(big);
+        @memset(big, 'x');
+        try chunker.feed(big, &counter, Counter.onSentence);
+        try std.testing.expect(counter.count > 300);
+        try std.testing.expect(chunker.buf.items.len < 200);
+    }
+    // 70 KiB WITH boundaries streams fine: the buffer drains as
+    // sentences emit, so the cap is on the tail, not on total
+    // throughput.
+    {
+        var chunker = SentenceChunker.init(alloc);
+        defer chunker.deinit();
+        var counter = Counter{};
+        const many = try alloc.alloc(u8, 70 * 1024);
+        defer alloc.free(many);
+        for (0..many.len / 3) |i| @memcpy(many[i * 3 ..][0..3], "a. ");
+        try chunker.feed(many, &counter, Counter.onSentence);
+        try std.testing.expect(counter.count > 20000);
+        try std.testing.expect(chunker.buf.items.len < 64 * 1024);
+    }
+}
+
+test "text turn fails honestly when the brain reply exceeds 64 KiB" {
+    const alloc = std.testing.allocator;
+    // A brain that streams 70 KiB of short sentences with no end.
+    const LongBrain = struct {
+        fn replyFn(
+            ptr: *anyopaque,
+            cb_alloc: std.mem.Allocator,
+            prompt: []const u8,
+            cancel: ?*const std.atomic.Value(bool),
+            chunk_ctx: *anyopaque,
+            on_chunk: brain.ChunkFn,
+        ) anyerror![]const u8 {
+            _ = ptr;
+            _ = prompt;
+            _ = cancel;
+            var i: usize = 0;
+            while (i < 7000) : (i += 1) {
+                try on_chunk(chunk_ctx, "word word. ");
+            }
+            // The chunks are the reply; runBrain ignores the
+            // returned slice when chunks were delivered.
+            return try cb_alloc.dupe(u8, "done");
+        }
+    };
+    var dummy: u8 = 0;
+    var agent = brain.AgentBrain{ .ctx = &dummy, .callback = LongBrain.replyFn };
+    var conv = try Conversation.init(alloc, std.testing.io, agent.asBrain(), "v1", "en");
+    defer conv.deinit();
+    try std.testing.expectError(error.TooLarge, conv.processText("hello"));
 }
 
 test "barge-in cancels the reply and answers the interruption" {

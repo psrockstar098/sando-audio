@@ -38,9 +38,13 @@ const vocabulary = @import("vocabulary.zig");
 const pronunciation = @import("pronunciation.zig");
 const adaptive_ear = @import("adaptive_ear.zig");
 const vad = @import("vad.zig");
+const memory = @import("memory.zig");
 
 pub const default_port: u16 = 8080;
 pub const default_max_sessions: usize = 32;
+/// Most connections that may wait for a worker (Fix 7). Must be a
+/// power of two (the ring underneath requires it).
+pub const max_queue_connections: usize = 128;
 pub const default_max_body_bytes: usize = 8 << 20;
 pub const max_json_bytes: usize = 64 << 10;
 
@@ -155,10 +159,12 @@ pub const Server = struct {
     asr_mu: std.Io.Mutex = .init,
     /// Same as asr_mu, for the shared TTS session + reference clip.
     tts_mu: std.Io.Mutex = .init,
-    /// Pending connections for the worker pool (Fix 2).
-    queue: std.ArrayList(std.Io.net.Stream) = .empty,
-    queue_mu: std.Io.Mutex = .init,
-    queue_cond: std.Io.Condition = .init,
+    /// Pending connections for the worker pool (Fix 2), bounded
+    /// (Fix 7): at most max_queue_connections wait for a worker.
+    /// The accept thread blocks while the queue is full — TCP
+    /// backpressure (the kernel backlog fills) instead of
+    /// unbounded growth under a connection flood.
+    queue: memory.BoundedQueue(std.Io.net.Stream) = undefined,
     asr: ?runtime.Session = null,
     asr_failed: bool = false,
     asr_error: []const u8 = "",
@@ -184,6 +190,8 @@ pub const Server = struct {
         const addr = try std.Io.net.IpAddress.parse(opts.host, opts.port);
         var listener = try addr.listen(io, .{ .reuse_address = true });
         errdefer listener.deinit(io);
+        var queue = try memory.BoundedQueue(std.Io.net.Stream).init(alloc, io, max_queue_connections);
+        errdefer queue.deinit(alloc);
         return .{
             .alloc = alloc,
             .io = io,
@@ -194,6 +202,7 @@ pub const Server = struct {
             .metrics = oneapi.Metrics.init(alloc, io, models.nowMs(io)),
             .sessions = std.StringHashMap(*SessionEntry).init(alloc),
             .session_order = std.ArrayList([]const u8).empty,
+            .queue = queue,
         };
     }
 
@@ -212,6 +221,9 @@ pub const Server = struct {
         self.session_order.deinit(self.alloc);
         // Workers have joined by now (run() joins before it
         // returns); the queue holds only unhandled connections.
+        // close() first so no waiter is left behind (deinit on a
+        // queue with waiters would strand them).
+        self.queue.close();
         self.queue.deinit(self.alloc);
         if (self.asr) |*s| s.deinit(self.alloc);
         if (self.tts) |*s| s.deinit(self.alloc);
@@ -231,6 +243,11 @@ pub const Server = struct {
     /// thread: closing the listener unblocks a pending accept.
     pub fn shutdown(self: *Server) void {
         self.stop.store(true, .release);
+        // Wake the accept thread if it is blocked pushing onto a
+        // full queue, and workers blocked popping an empty one
+        // (Fix 7): close() wakes every waiter. The dummy connection
+        // below wakes a thread blocked in accept() instead.
+        self.queue.close();
         // Wake the accept loop with a loopback connection: closing
         // the listener from another thread does NOT unblock a
         // blocked accept() on Linux, so this dummy connection is
@@ -256,30 +273,20 @@ pub const Server = struct {
     }
 
     /// One pool worker: take connections off the queue and handle
-    /// them. Exits when shutdown is set (run() broadcasts on exit).
+    /// them. Exits when the queue is closed and drained (shutdown).
     /// Queued connections left at shutdown are closed by run().
+    /// Each worker owns one arena, reset per connection (Fix 7,
+    /// the Fix 4 deferred item): no per-connection arena alloc,
+    /// and the buffers are reused across connections. The arena
+    /// only ever holds per-request temporaries — conversations and
+    /// sessions are allocated from the server's long-lived
+    /// allocator, never from it.
     fn workerLoop(self: *Server) void {
-        while (true) {
-            self.queue_mu.lockUncancelable(self.io);
-            while (self.queue.items.len == 0 and !self.stop.load(.acquire)) {
-                self.queue_cond.wait(self.io, &self.queue_mu) catch {
-                    self.queue_mu.unlock(self.io);
-                    return;
-                };
-            }
-            if (self.queue.items.len == 0) {
-                // Stopped with nothing queued.
-                self.queue_mu.unlock(self.io);
-                return;
-            }
-            if (self.stop.load(.acquire)) {
-                // Shutdown: leave queued connections for run() to close.
-                self.queue_mu.unlock(self.io);
-                return;
-            }
-            const stream = self.queue.orderedRemove(0);
-            self.queue_mu.unlock(self.io);
-            self.handleConnection(stream) catch {};
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        while (self.queue.pop()) |stream| {
+            _ = arena.reset(.retain_capacity);
+            self.handleConnection(stream, arena.allocator()) catch {};
             stream.close(self.io);
         }
     }
@@ -303,15 +310,19 @@ pub const Server = struct {
             started += 1;
         }
         defer {
-            // Wake idle workers, join them, then close any
-            // connection still queued at shutdown.
-            self.queue_mu.lockUncancelable(self.io);
-            self.queue_cond.broadcast(self.io);
-            self.queue_mu.unlock(self.io);
+            // Close the queue (wakes workers blocked in pop), join
+            // them, then close any connection still queued at
+            // shutdown. shutdown() already closed the queue; close
+            // is idempotent, so this also covers a run() that
+            // exits on its own (listener died).
+            self.queue.close();
             for (workers[0..started]) |*w| w.join();
-            for (self.queue.items) |*s| s.close(self.io);
-            self.queue.clearRetainingCapacity();
+            while (self.queue.tryPop()) |*st| st.close(self.io);
         }
+        // Arena for the inline fallback (started == 0), reset per
+        // connection like the workers' arenas.
+        var inline_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer inline_arena.deinit();
         while (!self.stop.load(.acquire)) {
             const stream = self.listener.accept(self.io) catch |err| {
                 if (err == error.SocketNotListening) break;
@@ -323,25 +334,29 @@ pub const Server = struct {
                 break;
             }
             if (started == 0) {
-                self.handleConnection(stream) catch {};
+                // No worker could be spawned: handle inline with
+                // the reused arena (the old sequential behavior)
+                // rather than refusing connections.
+                _ = inline_arena.reset(.retain_capacity);
+                self.handleConnection(stream, inline_arena.allocator()) catch {};
                 stream.close(self.io);
             } else {
-                self.queue_mu.lockUncancelable(self.io);
-                self.queue.append(self.alloc, stream) catch {
-                    self.queue_mu.unlock(self.io);
+                // Blocks while the queue is full (Fix 7): TCP
+                // backpressure instead of unbounded growth. Fails
+                // only once the queue is closed (shutdown).
+                self.queue.push(stream) catch {
                     stream.close(self.io);
                     continue;
                 };
-                self.queue_cond.signal(self.io);
-                self.queue_mu.unlock(self.io);
             }
         }
     }
 
-    fn handleConnection(self: *Server, stream: std.Io.net.Stream) !void {
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        const alloc = arena.allocator();
+    /// One connection: read the request head and route it.
+    /// `alloc` is the caller's per-worker arena (Fix 7), reset
+    /// after each connection — only per-request temporaries live
+    /// in it, so nothing here may outlive the connection.
+    fn handleConnection(self: *Server, stream: std.Io.net.Stream, alloc: std.mem.Allocator) !void {
         var in_buf: [8192]u8 = undefined;
         var out_buf: [8192]u8 = undefined;
         var reader = stream.reader(self.io, &in_buf);
@@ -1587,6 +1602,36 @@ test "integration: cancelConversation sets the atomic flag from outside the turn
     const entry = server.sessions.get(conv_id).?;
     server.sessions_mu.unlock(io);
     try std.testing.expect(entry.conv.cancel_requested.load(.acquire));
+}
+
+test "integration: the connection queue is bounded at 128 (backpressure, not unbounded growth)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0, .max_workers = 1 }, null, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var clients: std.ArrayList(std.Io.net.Stream) = .empty;
+    defer clients.deinit(alloc);
+    // One silent connection occupies the single worker: it blocks
+    // in receiveHead waiting for a request that never comes.
+    try clients.append(alloc, try addr.connect(io, .{ .mode = .stream }));
+    std.Io.sleep(io, .fromMilliseconds(200), .awake) catch {};
+    // Flood 200 more connections. The accept thread enqueues only
+    // up to the cap, then waits (TCP backpressure); the rest stay
+    // in the kernel backlog, never in our queue.
+    for (0..200) |_| {
+        try clients.append(alloc, try addr.connect(io, .{ .mode = .stream }));
+    }
+    std.Io.sleep(io, .fromMilliseconds(500), .awake) catch {};
+    try std.testing.expectEqual(@as(usize, 128), server.queue.len());
+    // Close every client: the worker's blocked read fails, the
+    // queue drains, shutdown can join.
+    for (clients.items) |*s| s.close(io);
 }
 
 test "integration: auth enforced when a key is configured" {

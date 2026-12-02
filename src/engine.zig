@@ -37,8 +37,13 @@ pub const Engine = struct {
     registry: models.ModelRegistry,
     plugins: plugin.PluginManager,
     pool: memory.FramePool,
-    input_ring: memory.RingBuffer(*memory.Frame),
-    output_ring: memory.RingBuffer(*memory.Frame),
+    /// Bounded wait/notify queues (Fix 7): producers wait while
+    /// full and consumers wait while empty, instead of spinning
+    /// on the bare SPSC ring or dropping frames silently. The
+    /// live-audio work pushes/pops frames here with tryPush/tryPop
+    /// (never block the capture thread) or push/pop (block).
+    input_ring: memory.BoundedQueue(*memory.Frame),
+    output_ring: memory.BoundedQueue(*memory.Frame),
     arena: memory.AudioArena,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Serializes runtime access (Fix 2): model loads and session
@@ -87,9 +92,9 @@ pub const Engine = struct {
         var pool = try memory.FramePool.init(alloc, default_frame_pool_size, frame_len);
         errdefer pool.deinit(alloc);
 
-        var input_ring = try memory.RingBuffer(*memory.Frame).init(alloc, default_ring_capacity);
+        var input_ring = try memory.BoundedQueue(*memory.Frame).init(alloc, io, default_ring_capacity);
         errdefer input_ring.deinit(alloc);
-        var output_ring = try memory.RingBuffer(*memory.Frame).init(alloc, default_ring_capacity);
+        var output_ring = try memory.BoundedQueue(*memory.Frame).init(alloc, io, default_ring_capacity);
         errdefer output_ring.deinit(alloc);
 
         var arena = try memory.AudioArena.init(alloc, default_arena_bytes);
