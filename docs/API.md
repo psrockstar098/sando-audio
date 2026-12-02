@@ -130,12 +130,29 @@ English Moonshine, and the report says the transcript is partial.
 Unknown codes are 400.
 Sessions are in-memory, capped at `--max-sessions` (default 32);
 the oldest evicts when the cap is hit. The brain behind the
-server's ask endpoint is the mock brain — a real LLM brain over
-HTTP is available to the CLI instead (`converse --brain http`,
-see below), so no key ever crosses the server wire.
+server's ask endpoint is the configured brain: the server talks
+to the `[brain]` endpoint when `SANDO_BRAIN_API_KEY` is set in
+the environment (or a `.env` file in the run directory) OR the
+`[brain] url` differs from the local-Ollama default
+(`http://127.0.0.1:11434/v1/chat/completions`); otherwise it
+answers from the local mock brain. A key alone selects HTTP even
+at the default URL; a non-default URL alone selects HTTP even
+without a key. The same selection — and the same sessions — back
+the `/v1/stream` duplex endpoint, so a streamed turn uses the
+same brain as an ask.
 
 `POST /v1/conversation/<id>/ask` `{"text":"hello"}` →
-`{"id":"...","transcript":"hello","reply":"Hey! Good to hear you. What's going on?","asr":"skipped","brain":"ran","tts":"unavailable","pulse":"skipped","pulse_note":null,"pulse_context":null,"barged_in":false,"turns":2,"partial_reply":null,"interrupt_text":null}`.
+`{"id":"...","transcript":"hello","reply":"Hey! Good to hear you. What's going on?","asr":"skipped","brain":"ran","brain_note":null,"tts":"unavailable","pulse":"skipped","pulse_note":null,"pulse_context":null,"barged_in":false,"turns":2,"partial_reply":null,"interrupt_text":null}`.
+
+`brain` is the brain leg: `"ran"` when the configured brain
+answered, `"unavailable"` when the configured HTTP brain failed
+mid-turn (unreachable, 401, bad SSE, ...) and the local mock
+brain answered instead — the reply is the mock's, and
+`brain_note` says so plainly, e.g. `"brain failed
+(ConnectionRefused) — answered from the local mock brain"`. The
+turn still returns 200; the engine never claims the real brain
+answered when it did not. `brain_note` is `null` when the
+configured brain answered.
 
 When the turn asks something knowledge-needing and Pulse is on, the ask goes to Pulse first and the answer rides in the brain's prompt: `pulse` is `"ran"` with `pulse_note` like `"Pulse: 2 sources, confidence 0.82"` and `pulse_context` carrying the formatted knowledge the brain saw. When Pulse is unreachable or has nothing on the question, `pulse` is `"unavailable"`, `pulse_note` says so plainly, and the turn still runs without knowledge — the engine never fakes an answer. `pulse` is `"skipped"` when Pulse is disabled or the turn is not a question. Pulse is configured in the `[pulse]` section of `config/sando.toml` (`url`, default `http://127.0.0.1:9000`; `enabled`, default `true`) and the brain in `[brain]` (`url`, default the local Ollama chat-completions endpoint; `model`, default `"local"`; `temperature`, default `0.7`; `max_tokens`, optional — omitted when unset so the server default applies). `converse` accepts `--pulse-url`, `--no-pulse`, `--brain-url`, `--brain-model`, `--brain-temperature`, `--brain-max-tokens` for one run. The brain key is never in the file: set `SANDO_BRAIN_API_KEY` in the environment, or drop it in a `.env` file in the run directory (real environment wins over `.env`). The brain sends the session's system prompt as a real `{"role":"system",...}` message first, then the turn as the `user` message.
 `asr`/`brain`/`tts` are leg statuses (`skipped`/`ran`/`unavailable`
@@ -191,9 +208,14 @@ history.
 library). Binary s16 PCM (24 kHz mono, ≤ 4 KB frames) in; JSON
 (`ready` / `partial` / `final` / `reply` / `interrupted` / `error`)
 plus binary s16 PCM TTS audio out. Text JSON controls: `text`,
-`interrupt`, `close`. A plain GET without the upgrade is an honest
-400. One request per connection still applies to the HTTP routes;
-the WebSocket is the long-lived connection.
+`interrupt`, `close`. A `reply` message carries the turn result
+— `transcript`, `reply`, the `asr` / `brain` / `tts` leg
+statuses, `brain_note` (null unless the configured HTTP brain
+failed and the local mock brain answered instead — same rule as
+`/ask`), `barged_in`, and `partial_reply`. A plain GET without
+the upgrade is an honest 400. One request per connection still
+applies to the HTTP routes; the WebSocket is the long-lived
+connection.
 
 `GET /v1/audio/devices` →
 `{"device":"alsa","has_alsa":true,"sample_rate":24000,"channels":1,"frame_ms":10,"target_latency_ms":50}`.
@@ -239,7 +261,8 @@ sample.
   of Phase 5; the server is a local dev server, not a production
   deployment (see `docs/DEPLOY.md`).
 - **No real cloud LLM calls.** The HTTP brain is proven against
-  a local mock endpoint only; a real key works now
+  a local mock endpoint only (unit tests + a live server check
+  against a mock endpoint on this VM); a real key works now
   (`SANDO_BRAIN_API_KEY` in the environment or a `.env` file),
   but no real cloud call has been made from this VM yet — that
   live test is the owner's step.
