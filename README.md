@@ -6,9 +6,8 @@ comes from a brain you plug in (any LLM or agent); the engine is the
 voice. It is not a chatbot, a virtual assistant, or an app. It is the
 part that talks.
 
-Engineered in Zig. It speaks Liberian English and Koloqua, and any
-language its models support. This repository is the Zig
-orchestration/runtime layer over
+Engineered in Zig. It speaks any language its models support. This
+repository is the Zig orchestration/runtime layer over
 [audio.cpp](https://github.com/0xShug0/audio.cpp) via its public C ABI.
 
 All 5 phases of the roadmap are complete (see [STATUS.md](STATUS.md)).
@@ -35,9 +34,9 @@ for the verification results.
 - OneAPI live: health, languages, identify, vocab, pronounce, route,
   conversation lifecycle, metrics, WebUI, VAD, real ASR, ModelHub
 - SDKs green against the live server: C, JS, Python, Zig
-- Language identification 76.9% on the real dataset (38,494 entries,
-  17 languages); Koloqua 27% on short glosses, code-switch detection
-  still weak — honest gaps, see below
+- Language identification 76.9% on a real multilingual dataset
+  (38,494 entries, 17 languages); short-phrase identification and
+  code-switch detection still weak — honest gaps, see below
 - Live `converse` verified with real speech and a mock brain;
   TTS proven by CI on a 16 GB runner (not runnable on a small VM)
 
@@ -45,12 +44,12 @@ for the verification results.
 
 - **A real brain.** `converse` still answers through a mock brain. Any
   model can be plugged in now — stock Qwen3-TTS base, Moonshine or
-  Whisper for hearing, any LLM as the brain. The fine-tuned Koloqua
-  voice swaps in later as a config change, not a rebuild.
+  Whisper for hearing, any LLM as the brain. A fine-tuned voice
+  swaps in later as a config change, not a rebuild.
 - **Real tests, on a machine with a mic and RAM:** a live-mic
   end-to-end test (speak, get a spoken reply, measure the full loop);
-  a real conversation test with a real brain; a Koloqua conversation
-  test (speak Koloqua, get Koloqua back); a listen test of the stock
+  a real conversation test with a real brain; a second-language
+  conversation test (speak it, get it back); a listen test of the stock
   TTS voice.
 - **Own stack only.** No LiveKit, Pipecat, Haru-4B, or any other
   external framework as an extension.
@@ -124,11 +123,11 @@ sando-audio plugins load --manifest examples/plugins/noop/manifest.toml
 
 ## Honest gaps
 
-- Koloqua ASR and TTS do not exist yet — Koloqua conversation is
-  text only; `route` says so and falls back to Moonshine (English).
-  No Koloqua audio has been generated or transcribed by a Koloqua model.
-- Koloqua identification is 27% on short glosses; code-switch
-  detection is poor (8/100 boundaries).
+- Some languages have no ASR or TTS model yet — conversation in those
+  languages is text only; `route` says so and falls back to an English
+  model honestly.
+- Identification is 27% on short glosses in the weakest language;
+  code-switch detection is poor (8/100 boundaries).
 - TTS is not verified live on a small VM — the 1.9 GB model cannot
   load there. CI proves it on a 16 GB runner.
 - No real cloud brain has been called — the HTTP brain was proven only

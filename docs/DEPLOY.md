@@ -17,7 +17,7 @@ cp config/sando.example.toml config/sando.toml
 # Serve (binds 127.0.0.1 by default; dataset dir is optional)
 SANDO_API_KEY=$(head -c 32 /dev/urandom | base64) \
   ./zig-out/bin/sando-audio serve --port 8080 \
-  --data-dir ~/workspace/liberia-language-data/datasets
+  --data-dir <datasets>
 ```
 
 Flags: `--config` (default `config/sando.toml`), `--host`
@@ -69,7 +69,7 @@ only — never from a flag or a file, and never logged.
 curl http://127.0.0.1:8080/v1/health
 curl http://127.0.0.1:8080/v1/version
 curl -X POST http://127.0.0.1:8080/v1/language/identify \
-  -d '{"text":"They fini fool we pekin them."}'
+  -d '{"text":"Hello, how are you doing today?"}'
 curl -X POST http://127.0.0.1:8080/v1/conversation -d '{"language":"en"}'
 # take the id and ask:
 curl -X POST http://127.0.0.1:8080/v1/conversation/<id>/ask -d '{"text":"hello"}'

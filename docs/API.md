@@ -11,7 +11,7 @@ Start it:
 ```sh
 ./zig-out/bin/sando-audio serve [--config config/sando.toml] \
   [--host 127.0.0.1] [--port 8080] [--max-sessions 32] \
-  [--data-dir ~/workspace/liberia-language-data/datasets]
+  [--data-dir <datasets>]
 ```
 
 `--data-dir` points at the language dataset directory (the
@@ -101,33 +101,33 @@ VM (copy + SHA-256 in one streaming pass).
 
 ### Languages (Phase 4)
 
-`GET /v1/languages` → `{"languages":[{"code":"en-lr","name":"Liberian English","status":"supported","script":"Latin","asr_model":"moonshine-small","tts_available":false}, {"code":"kq",...}, ...]}` — 11 languages.
+`GET /v1/languages` → `{"languages":[{"code":"en","name":"English","status":"supported","script":"Latin","asr_model":"moonshine-small","tts_available":false}, ...]}` — 11 languages.
 
-`POST /v1/language/identify` `{"text":"They fini fool we pekin them."}` →
-`{"language":"kq","name":"Koloqua","confidence":1,"scored":3,"tokens":6,"scores":[1,7,0,0,0,0,0,0,0,0,0]}`.
-Marker-based, no model. Measured on the real dataset: 76.9%
-identification accuracy (846/1,100); Koloqua itself only 27% —
+`POST /v1/language/identify` `{"text":"Hello, how are you doing today?"}` →
+`{"language":"en","name":"English","confidence":1,"scored":3,"tokens":6}`.
+Marker-based, no model. Measured on a real multilingual dataset: 76.9%
+identification accuracy (846/1,100); the weakest language only 27% —
 most attested entries are 3-word glosses with no strong marker.
 
-`POST /v1/language/vocab` `{"word":"fini","language":"kq"}` → real
+`POST /v1/language/vocab` `{"word":"hello","language":"en"}` → real
 cited entries (`id`, `side`, `input`, `response`,
 `standard_english`, `source`) from the dataset, max 8. Needs
 `--data-dir`, else `asr_unavailable`.
 
-`POST /v1/language/pronounce` `{"word":"pekin","language":"kq"}` →
-`{"word":"pekin","form":"They fini fool we pekin them.","meaning":"They have deceived our children.","id":"koloqua_00005","syllables":[...],"heuristic":true,"source":"..."}`.
+`POST /v1/language/pronounce` `{"word":"hello","language":"en"}` →
+`{"word":"hello","form":"...","meaning":"...","id":"...","syllables":[...],"heuristic":true,"source":"..."}`.
 Syllables are a heuristic split unless attested. Needs `--data-dir`.
 
-`POST /v1/language/route` `{"text":"I de go."}` →
-`{"language":"kq","confidence":1,"asr":"none","report":"language: kq (Koloqua) — asr: none, fallback moonshine-small (...)"}`.
-Honest about the missing Koloqua ASR model: the fallback is English
-Moonshine, and the report says the transcript is partial.
+`POST /v1/language/route` `{"text":"Bonjour, comment ça va?"}` →
+`{"language":"fr","confidence":1,"asr":"none","report":"language: fr — asr: none, fallback moonshine-small (...)"}`.
+Honest about a missing ASR model for the language: the fallback is
+English Moonshine, and the report says the transcript is partial.
 
 ### Conversations (Phase 3)
 
 `POST /v1/conversation` `{"language":"en","voice":"v1"}` → 201
-`{"id":"fbcab9760c625bbd","language":"en-lr","voice":"v1","turns":0}`.
-`"en"` normalizes to `"en-lr"` (legacy code). Unknown codes are 400.
+`{"id":"fbcab9760c625bbd","language":"en","voice":"v1","turns":0}`.
+Unknown codes are 400.
 Sessions are in-memory, capped at `--max-sessions` (default 32);
 the oldest evicts when the cap is hit. The brain over HTTP is the
 mock brain only — a real LLM brain is a library-level choice
@@ -141,9 +141,9 @@ When the turn asks something knowledge-needing and Pulse is on, the ask goes to 
 `asr`/`brain`/`tts` are leg statuses (`skipped`/`ran`/`unavailable`
 for text turns; `tts` is `unavailable` on this VM).
 
-`GET /v1/conversation/<id>` → `{"id":"...","language":"en-lr","voice":"v1","turns":[{"role":"user","text":"hello"},{"role":"assistant","text":"..."}]}`.
+`GET /v1/conversation/<id>` → `{"id":"...","language":"en","voice":"v1","turns":[{"role":"user","text":"hello"},{"role":"assistant","text":"..."}]}`.
 
-`GET /v1/conversations` → `{"sessions":[{"id":"...","language":"en-lr","voice":"v1","turns":2}]}`.
+`GET /v1/conversations` → `{"sessions":[{"id":"...","language":"en","voice":"v1","turns":2}]}`.
 
 `DELETE /v1/conversation/<id>` → `{"deleted":true}`; a second GET
 is 404 `session_not_found`.
@@ -210,7 +210,7 @@ sample.
   deployment (see `docs/DEPLOY.md`).
 - **No real cloud LLM calls.** The HTTP brain is the mock brain;
   cloud transport is tested against a local mock only.
-- **TTS and Koloqua ASR do not run on this VM** (see the 503s
+- **TTS and some ASR models do not run on this VM** (see the 503s
   above). The API reports that instead of simulating it.
 - **Sessions and jobs are in-memory.** A restart forgets
   conversations; there is no persistence, no queue, no retry.
