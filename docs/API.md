@@ -169,6 +169,36 @@ before any load, and the message carries the measured numbers.
 Unknown `task` is 400. WAV bodies are capped at 8 MiB (413);
 JSON bodies at 64 KiB.
 
+### Streaming & live (added 2026-12-02)
+
+`POST /v1/infer?task=asr&mode=streaming` with a WAV body →
+NDJSON lines (`partial` / `vad` / `final`); time-to-first-result is
+recorded in metrics. Moonshine emits no partial transcripts, so the
+first result is the full inference time (measured 2,849 ms on this
+VM).
+
+`POST /v1/infer?task=tts&mode=streaming` with `{"text":"..."}` →
+raw PCM16 audio streamed per chunk. Qwen3-TTS is a final-result
+backend, so with this model the audio arrives as one block at the
+end; incremental chunks flow if a future backend emits them.
+
+`POST /v1/conversation/<id>/interrupt` →
+`{"interrupted":true,"discarded":N}`; unknown id is 404. Stops the
+TTS worker and flushes the output ring; the partial reply stays in
+history.
+
+`GET /v1/stream` upgrades to a WebSocket (RFC 6455, stdlib — no
+library). Binary s16 PCM (24 kHz mono, ≤ 4 KB frames) in; JSON
+(`ready` / `partial` / `final` / `reply` / `interrupted` / `error`)
+plus binary s16 PCM TTS audio out. Text JSON controls: `text`,
+`interrupt`, `close`. A plain GET without the upgrade is an honest
+400. One request per connection still applies to the HTTP routes;
+the WebSocket is the long-lived connection.
+
+`GET /v1/audio/devices` →
+`{"device":"alsa","has_alsa":true,"sample_rate":24000,"channels":1,"frame_ms":10,"target_latency_ms":50}`.
+Reports `null_device` when no audio backend is present.
+
 ## SDKs
 
 | SDK | Path | Notes |
@@ -199,10 +229,6 @@ sample.
 
 ## What OneAPI does NOT do (honest gaps)
 
-- **No WebSocket.** The brief left it a stretch goal; the core was
-  the priority and streaming over HTTP (chunked ASR + the `stream`
-  C API) already covers the live path. One request per connection,
-  then close.
 - **No WebRTC, telephony/SIP, distributed inference, load
   balancing, cloud hosting, voice marketplace, business/calling
   agents, AI video voice, or game NPC voices.** All explicitly out
