@@ -129,6 +129,29 @@ pub const Engine = struct {
         return self.pool.frame_len;
     }
 
+    /// Borrow one preallocated frame from the pool (null when the
+    /// pool is exhausted — never allocates). Return it with
+    /// returnFrame when done.
+    pub fn borrowFrame(self: *Engine) ?*memory.Frame {
+        return self.pool.acquire();
+    }
+
+    /// Return a borrowed frame to the pool.
+    pub fn returnFrame(self: *Engine, frame: *memory.Frame) void {
+        self.pool.release(frame);
+    }
+
+    /// Reclaim all per-frame scratch at once (bump arena reset).
+    pub fn resetScratch(self: *Engine) void {
+        self.arena.reset();
+    }
+
+    /// Allocator over the per-frame scratch arena (zero heap
+    /// allocation; see memory.AudioArena.allocator).
+    pub fn scratchAllocator(self: *Engine) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+
     /// Register every model in the config and load its weights through
     /// the runtime. Stops at the first failure and records the model
     /// name in `last_error_model`. No weights are ever downloaded.
@@ -441,4 +464,29 @@ test "lazy loading: asr run succeeds when the tts model file is missing" {
     defer engine2.deinit();
     try engine2.loadModelsForTask(.asr);
     try std.testing.expect(engine2.last_error_model == null);
+}
+
+test "engine frame borrow/return and scratch reset" {
+    const alloc = std.testing.allocator;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\
+    );
+    var engine = try Engine.init(alloc, std.testing.io, cfg);
+    defer engine.deinit();
+    try std.testing.expectEqual(@as(usize, default_frame_pool_size), engine.pool.available());
+    const f = engine.borrowFrame().?;
+    try std.testing.expectEqual(@as(usize, default_frame_pool_size - 1), engine.pool.available());
+    engine.returnFrame(f);
+    try std.testing.expectEqual(@as(usize, default_frame_pool_size), engine.pool.available());
+    const scratch = engine.scratchAllocator();
+    _ = try scratch.alloc(u8, 128);
+    try std.testing.expect(engine.arena.usedBytes() > 0);
+    engine.resetScratch();
+    try std.testing.expectEqual(@as(usize, 0), engine.arena.usedBytes());
 }

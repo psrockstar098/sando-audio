@@ -196,7 +196,79 @@ pub const AudioArena = struct {
     pub fn capacityBytes(self: *const AudioArena) usize {
         return self.buf.len;
     }
+
+    /// `std.mem.Allocator` over the bump block (single-threaded, like
+    /// `std.heap.FixedBufferAllocator`): alloc bumps, free only
+    /// reclaims the most recent allocation, reset reclaims
+    /// everything. Lets alloc-taking helpers (event text/VAD copies)
+    /// run on per-frame scratch with zero heap allocation.
+    pub fn allocator(self: *AudioArena) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = arenaAlloc,
+                .resize = arenaResize,
+                .remap = arenaRemap,
+                .free = arenaFree,
+            },
+        };
+    }
+
+    fn ownsSlice(self: *const AudioArena, slice: []u8) bool {
+        const start = @intFromPtr(self.buf.ptr);
+        const end = start + self.buf.len;
+        const s = @intFromPtr(slice.ptr);
+        return s >= start and s + slice.len <= end;
+    }
+
+    fn isLastAllocation(self: *const AudioArena, slice: []u8) bool {
+        return slice.ptr + slice.len == self.buf.ptr + self.used;
+    }
 };
+
+fn arenaAlloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+    const self: *AudioArena = @ptrCast(@alignCast(ctx));
+    _ = ra;
+    const adjust = std.mem.alignPointerOffset(self.buf.ptr + self.used, alignment.toByteUnits()) orelse return null;
+    const adjusted = self.used + adjust;
+    const new_used = adjusted + n;
+    if (new_used > self.buf.len) return null;
+    self.used = new_used;
+    return self.buf.ptr + adjusted;
+}
+
+fn arenaResize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_size: usize, ra: usize) bool {
+    const self: *AudioArena = @ptrCast(@alignCast(ctx));
+    _ = alignment;
+    _ = ra;
+    std.debug.assert(self.ownsSlice(buf));
+    if (!self.isLastAllocation(buf)) {
+        if (new_size > buf.len) return false;
+        return true;
+    }
+    if (new_size <= buf.len) {
+        self.used -= buf.len - new_size;
+        return true;
+    }
+    const add = new_size - buf.len;
+    if (add + self.used > self.buf.len) return false;
+    self.used += add;
+    return true;
+}
+
+fn arenaRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+    return if (arenaResize(ctx, memory, alignment, new_len, ra)) memory.ptr else null;
+}
+
+fn arenaFree(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+    const self: *AudioArena = @ptrCast(@alignCast(ctx));
+    _ = alignment;
+    _ = ra;
+    std.debug.assert(self.ownsSlice(buf));
+    if (self.isLastAllocation(buf)) {
+        self.used -= buf.len;
+    }
+}
 
 test "frame pool acquire/release" {
     const alloc = std.testing.allocator;
@@ -245,4 +317,23 @@ test "audio arena bump and reset" {
     arena.reset();
     try std.testing.expectEqual(@as(usize, 0), arena.usedBytes());
     try std.testing.expect(arena.allocBytes(64, 8) != null);
+}
+
+test "audio arena allocator: bump alloc, free reclaims only the last, reset reclaims all" {
+    const alloc = std.testing.allocator;
+    var arena = try AudioArena.init(alloc, 64);
+    defer arena.deinit(alloc);
+    const scratch = arena.allocator();
+    const a = try scratch.alloc(u8, 16);
+    try std.testing.expectEqual(@as(usize, 16), arena.usedBytes());
+    const b = try scratch.alloc(u8, 16);
+    try std.testing.expectEqual(@as(usize, 32), arena.usedBytes());
+    scratch.free(a); // not the last allocation: no reclaim (bump)
+    try std.testing.expectEqual(@as(usize, 32), arena.usedBytes());
+    scratch.free(b); // last allocation: reclaimed
+    try std.testing.expectEqual(@as(usize, 16), arena.usedBytes());
+    arena.reset();
+    try std.testing.expectEqual(@as(usize, 0), arena.usedBytes());
+    // Exhaustion fails honestly instead of growing the block.
+    try std.testing.expectError(error.OutOfMemory, scratch.alloc(u8, 65));
 }

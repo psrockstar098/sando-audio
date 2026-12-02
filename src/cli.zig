@@ -1160,21 +1160,40 @@ fn cmdStream(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: St
 /// Energy VAD over a WAV file, labelled as a fallback — never
 /// presented as a model result. Shared by the `vad` subcommand and
 /// `run --task vad` when no vad model can load.
+/// Copy channel 0 of interleaved PCM into `out` (mono scratch).
+/// `out.len` must equal samples.len / channels.
+fn monoChannel0(out: []f32, samples: []const f32, channels: u8) void {
+    for (0..out.len) |i| out[i] = samples[i * @as(usize, channels)];
+}
+
+test "monoChannel0 takes channel 0 of stereo input" {
+    const samples = [_]f32{ 0.1, 0.9, 0.2, 0.8, 0.3, 0.7 };
+    var mono: [3]f32 = undefined;
+    monoChannel0(&mono, &samples, 2);
+    try std.testing.expectEqual(@as(f32, 0.1), mono[0]);
+    try std.testing.expectEqual(@as(f32, 0.2), mono[1]);
+    try std.testing.expectEqual(@as(f32, 0.3), mono[2]);
+}
+
 fn runEnergyVad(alloc: std.mem.Allocator, out: *std.Io.Writer, wav: audio.WavData) !u8 {
     var energy = vad.EnergyVad.init(wav.sample_rate);
     var tracker = vad.VadTracker.init(alloc, wav.sample_rate);
     defer tracker.deinit();
     var offset: usize = 0;
     const chunk_frames = wav.sample_rate / 10; // 100 ms chunks
+    // One mono scratch buffer for the whole file (Fix 4): the old
+    // code allocated and freed a mono slice per chunk.
+    var mono_buf: []f32 = &.{};
+    if (wav.channels != 1) mono_buf = try alloc.alloc(f32, chunk_frames);
+    defer alloc.free(mono_buf);
     while (offset < wav.samples.len) {
         const end = @min(offset + chunk_frames * @as(usize, wav.channels), wav.samples.len);
         // EnergyVad is mono: feed channel 0 when stereo.
         if (wav.channels == 1) {
             if (energy.feed(wav.samples[offset..end])) |act| try tracker.feed(act);
         } else {
-            var mono = try alloc.alloc(f32, (end - offset) / @as(usize, wav.channels));
-            defer alloc.free(mono);
-            for (0..mono.len) |i| mono[i] = wav.samples[offset + i * @as(usize, wav.channels)];
+            const mono = mono_buf[0 .. (end - offset) / @as(usize, wav.channels)];
+            monoChannel0(mono, wav.samples[offset..end], wav.channels);
             if (energy.feed(mono)) |act| try tracker.feed(act);
         }
         offset = end;
@@ -1523,14 +1542,18 @@ fn cmdConverse(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: 
         defer tracker.deinit();
         var offset: usize = 0;
         const chunk_frames = wav.sample_rate / 10; // 100 ms chunks
+        // One mono scratch buffer per file (Fix 4): the old code
+        // allocated and freed a mono slice per chunk.
+        var mono_buf: []f32 = &.{};
+        if (wav.channels != 1) mono_buf = try alloc.alloc(f32, chunk_frames);
+        defer alloc.free(mono_buf);
         while (offset < wav.samples.len) {
             const end = @min(offset + chunk_frames * @as(usize, wav.channels), wav.samples.len);
             if (wav.channels == 1) {
                 if (energy.feed(wav.samples[offset..end])) |act| try tracker.feed(act);
             } else {
-                var mono = try alloc.alloc(f32, (end - offset) / @as(usize, wav.channels));
-                defer alloc.free(mono);
-                for (0..mono.len) |i| mono[i] = wav.samples[offset + i * @as(usize, wav.channels)];
+                const mono = mono_buf[0 .. (end - offset) / @as(usize, wav.channels)];
+                monoChannel0(mono, wav.samples[offset..end], wav.channels);
                 if (energy.feed(mono)) |act| try tracker.feed(act);
             }
             offset = end;

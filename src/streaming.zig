@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const audiocpp = @import("audiocpp.zig");
+const memory = @import("memory.zig");
 const runtime = @import("runtime.zig");
 const vad = @import("vad.zig");
 
@@ -110,6 +111,54 @@ pub const StreamPump = struct {
     pub fn policy(self: *StreamPump) !audiocpp.StreamPolicy {
         return self.session.streamPolicy();
     }
+
+    /// Non-allocating push: events are written into `out`
+    /// (caller-owned, preallocated) and their text/VAD copies live
+    /// in `scratch` (an AudioArena the caller resets per frame after
+    /// consuming the events). Returns the number of events written;
+    /// backend events beyond `out.len` are not drained — they stay
+    /// queued for the next call. `alloc` is the heap allocator the
+    /// caller would otherwise use: this function never calls it on
+    /// the steady-state path (pass std.testing.FailingAllocator to
+    /// prove it). It exists so the no-heap-allocation contract is
+    /// enforceable by test. Events in `out` borrow from `scratch`:
+    /// deinit them with `scratch.allocator()` (free is a no-op
+    /// there) or just reset `scratch` after consuming them. When
+    /// `out` is full while an event is pending, the event is freed
+    /// and error.OutOfMemory is returned — size `out` for the most
+    /// events one chunk can produce (8 covers a 10 ms frame).
+    pub fn pushInto(
+        self: *StreamPump,
+        alloc: std.mem.Allocator,
+        out: []PumpedEvent,
+        scratch: *memory.AudioArena,
+        samples: []const f32,
+        sample_rate: u32,
+        channels: u8,
+        start_sample: i64,
+    ) !usize {
+        _ = alloc; // contract: the steady-state path never allocates from the heap
+        const scratch_alloc = scratch.allocator();
+        var n: usize = 0;
+        const first = try self.session.streamPush(samples, sample_rate, channels, start_sample);
+        if (first) |ev| {
+            if (n >= out.len) {
+                audiocpp.eventFree(ev);
+                return error.OutOfMemory;
+            }
+            out[n] = try fromEvent(scratch_alloc, ev);
+            n += 1;
+        }
+        while (try self.session.streamNextEvent()) |ev| {
+            if (n >= out.len) {
+                audiocpp.eventFree(ev);
+                return error.OutOfMemory;
+            }
+            out[n] = try fromEvent(scratch_alloc, ev);
+            n += 1;
+        }
+        return n;
+    }
 };
 
 /// Convert one backend event into an owned PumpedEvent, freeing the
@@ -118,6 +167,11 @@ pub const StreamPump = struct {
 fn fromEvent(alloc: std.mem.Allocator, event: *audiocpp.EventHandle) !PumpedEvent {
     var pumped = PumpedEvent{ .is_final = audiocpp.eventIsFinal(event) };
     errdefer pumped.deinit(alloc);
+    // The backend event is freed on every exit: without this, a
+    // failed copy (e.g. arena exhaustion in pushInto) leaked the
+    // handle. On success the explicit free below runs and this
+    // errdefer is skipped.
+    errdefer audiocpp.eventFree(event);
     const result = audiocpp.eventAsResult(event);
     if (audiocpp.textOf(result)) |t| {
         pumped.text = try alloc.dupe(u8, t.text);
@@ -197,6 +251,39 @@ pub const LiveStream = struct {
         return events;
     }
 
+    /// Non-allocating pushMic: same VAD tracking and barge-in as
+    /// pushMic, but events land in the caller's `out` slice with
+    /// payload copies in `scratch` (see StreamPump.pushInto). The
+    /// heap allocator is never touched on the steady-state path.
+    pub fn pushMicInto(
+        self: *LiveStream,
+        alloc: std.mem.Allocator,
+        out: []PumpedEvent,
+        scratch: *memory.AudioArena,
+        samples: []const f32,
+        sample_rate: u32,
+        channels: u8,
+    ) !usize {
+        var pump = StreamPump{ .session = self.asr };
+        const n = try pump.pushInto(alloc, out, scratch, samples, sample_rate, channels, self.pushed_samples);
+        self.pushed_samples += @intCast(samples.len / @as(usize, channels));
+        for (out[0..n]) |ev| {
+            for (ev.vad) |act| {
+                const was_speaking = self.turn.isSpeaking();
+                try self.tracker.feed(act);
+                if (act.kind == .speech_start and was_speaking) {
+                    if (self.turn.onSpeechStart()) {
+                        // Barge-in: stop TTS output immediately.
+                        if (self.tts) |tts| {
+                            tts.streamReset() catch {};
+                        }
+                    }
+                }
+            }
+        }
+        return n;
+    }
+
     /// Start speaking `text` on the TTS stream. No-op when no TTS
     /// session is attached (ASR-only engine).
     pub fn speak(self: *LiveStream, text: []const u8, language: ?[]const u8) !void {
@@ -255,4 +342,49 @@ test "pumped event deinit frees owned fields" {
     };
     ev.vad[0] = .{ .kind = .speech_start, .sample = 0, .probability = 0.9 };
     ev.deinit(alloc);
+}
+
+test "StreamPump.pushInto and LiveStream.pushMicInto allocate nothing from the heap after warm-up" {
+    const alloc = std.testing.allocator;
+    // Gate: needs the live streaming ASR backend and the Moonshine
+    // model on disk. Skips on a checkout without models or without
+    // the linked backend.
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
+    var rt = try runtime.Runtime.init(alloc, std.testing.io);
+    defer rt.deinit();
+    try rt.loadModel("moonshine-small", path, null);
+    var session = try rt.createSession("moonshine-small", .asr, .streaming, null, 0, 1);
+    defer session.deinit(alloc);
+    try session.streamStart(alloc, null);
+
+    var arena = try memory.AudioArena.init(alloc, 1 << 16);
+    defer arena.deinit(alloc);
+    var pump = StreamPump{ .session = &session };
+    var out: [8]PumpedEvent = undefined;
+    var silence: [240]f32 = undefined; // one 10 ms frame at 24 kHz
+    @memset(&silence, 0);
+    const failing = std.testing.failing_allocator;
+    // Warm-up: open the stream's steady state, then reset scratch.
+    _ = try pump.pushInto(failing, out[0..], &arena, &silence, 24000, 1, 0);
+    arena.reset();
+    // Steady state: ten more frames through the FailingAllocator.
+    // Any heap allocation fails the test at once.
+    var pushed: i64 = 240;
+    for (0..10) |_| {
+        const n = try pump.pushInto(failing, out[0..], &arena, &silence, 24000, 1, pushed);
+        for (out[0..n]) |*ev| ev.deinit(arena.allocator());
+        arena.reset();
+        pushed += 240;
+    }
+    // Same guarantee through the LiveStream path (VAD + barge-in).
+    var live = LiveStream.init(alloc, &session, null, 24000);
+    defer live.deinit();
+    for (0..10) |_| {
+        const n = try live.pushMicInto(failing, out[0..], &arena, &silence, 24000, 1);
+        for (out[0..n]) |*ev| ev.deinit(arena.allocator());
+        arena.reset();
+        pushed += 240;
+    }
 }
