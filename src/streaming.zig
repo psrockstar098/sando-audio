@@ -22,6 +22,7 @@ const std = @import("std");
 const audiocpp = @import("audiocpp.zig");
 const audio = @import("audio.zig");
 const memory = @import("memory.zig");
+const oneapi = @import("oneapi.zig");
 const runtime = @import("runtime.zig");
 const vad = @import("vad.zig");
 
@@ -78,6 +79,22 @@ pub const PumpedEvent = struct {
     }
 };
 
+/// One drained TTS audio chunk, copied out of the backend event
+/// before the event is freed. The caller owns `samples` (free with
+/// the allocator passed to pullAudio) — the event's result is
+/// borrowed and dies with the event, so the copy is the only safe
+/// hand-off. `is_final` marks the stream's last event.
+pub const TtsAudioChunk = struct {
+    samples: []const f32,
+    sample_rate: u32,
+    channels: u8,
+    is_final: bool,
+};
+
+/// Delivers one TTS audio chunk as it arrives. Returning an error
+/// aborts the drain (streamTts propagates it).
+pub const TtsChunkFn = *const fn (ctx: *anyopaque, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void;
+
 /// Pushes audio chunks through one streaming session and drains its
 /// event queue into owned PumpedEvents.
 pub const StreamPump = struct {
@@ -111,6 +128,90 @@ pub const StreamPump = struct {
     /// the family did not specify one).
     pub fn policy(self: *StreamPump) !audiocpp.StreamPolicy {
         return self.session.streamPolicy();
+    }
+
+    /// Pull one TTS audio chunk from the session's event queue:
+    /// streamNextEvent, then audioOf(eventAsResult), copying the
+    /// samples out before the event is freed. Returns null when the
+    /// queue is empty (not an error — the backend is still
+    /// synthesizing; poll again). Errors when the queued event
+    /// carries no audio (e.g. a text-only ASR event on a session
+    /// wired as TTS): the caller treats that as a TTS failure, not
+    /// as a chunk.
+    pub fn pullAudio(self: *StreamPump, alloc: std.mem.Allocator) !?TtsAudioChunk {
+        const ev = try self.session.streamNextEvent() orelse return null;
+        // The backend event is freed on every exit (same rule as
+        // fromEvent): a failed copy must not leak the handle.
+        errdefer audiocpp.eventFree(ev);
+        const is_final = audiocpp.eventIsFinal(ev);
+        const result = audiocpp.eventAsResult(ev);
+        const a = try audiocpp.audioOf(result);
+        const samples = try alloc.dupe(f32, a.samples);
+        audiocpp.eventFree(ev);
+        return .{
+            .samples = samples,
+            .sample_rate = a.sample_rate,
+            .channels = a.channels,
+            .is_final = is_final,
+        };
+    }
+
+    /// Stream one TTS request to completion, delivering audio chunks
+    /// to `on_chunk` as they arrive. The session must already be
+    /// started (streamStart called); this function finishes it
+    /// (streamFinish) and the caller must not call streamFinish again.
+    ///
+    /// Policy-aware (see audiocpp.h): a PULL_EVENTS family drains
+    /// streamNextEvent until the final event, polling with a 10 ms
+    /// sleep while the queue is empty; a FINAL_RESULT family skips
+    /// the drain — its audio arrives only with streamFinish. After
+    /// the drain, streamFinish is called; its audio is delivered
+    /// only when no chunk audio arrived (a backend that buffered
+    /// everything). Empty audio is never delivered as a chunk.
+    /// `cancel` is checked between chunks and while polling; a set
+    /// cancel returns error.Cancelled and leaves the session
+    /// mid-stream — the next streamStart resets it. Returns the
+    /// total samples delivered; 0 means the synthesis produced no
+    /// audio (the caller treats that as a skipped sentence, not a
+    /// spoken one).
+    pub fn streamTts(
+        self: *StreamPump,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        on_chunk: TtsChunkFn,
+        ctx: *anyopaque,
+        cancel: ?*const std.atomic.Value(bool),
+    ) !usize {
+        const stream_policy = try self.session.streamPolicy();
+        var delivered: usize = 0;
+        if (stream_policy.output == .pull_events) {
+            while (true) {
+                if (cancel) |c| if (c.load(.acquire)) return error.Cancelled;
+                const chunk = try self.pullAudio(alloc);
+                if (chunk) |c| {
+                    defer alloc.free(c.samples);
+                    try on_chunk(ctx, c.samples, c.sample_rate, c.channels);
+                    delivered += c.samples.len;
+                    if (c.is_final) break;
+                } else {
+                    // Queue empty — the backend is still synthesizing.
+                    try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+                }
+            }
+        }
+        // streamFinish always runs (it also releases the stream).
+        // A cancel set after the final event arrived is not
+        // reported: the sentence already completed.
+        var resp = try self.session.streamFinish();
+        defer resp.deinit();
+        if (delivered == 0) {
+            const a = try resp.audio();
+            if (a.samples.len > 0) {
+                try on_chunk(ctx, a.samples, a.sample_rate, a.channels);
+                delivered += a.samples.len;
+            }
+        }
+        return delivered;
     }
 
     /// Non-allocating push: events are written into `out`
@@ -724,4 +825,124 @@ test "LiveStream.pushMic recovers the stream after a backend error" {
     for (evs) |*ev| ev.deinit(alloc);
     alloc.free(evs);
     try std.testing.expectEqual(@as(i64, 480), live.pushed_samples);
+}
+
+/// Records TTS chunks delivered by StreamPump.streamTts, for tests.
+const TtsChunkRecorder = struct {
+    count: usize = 0,
+    total_samples: usize = 0,
+    peak: f32 = 0,
+    sample_rate: u32 = 0,
+    channels: u8 = 0,
+
+    fn record(ctx: *anyopaque, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+        const r: *TtsChunkRecorder = @ptrCast(@alignCast(ctx));
+        r.count += 1;
+        r.total_samples += samples.len;
+        r.sample_rate = sample_rate;
+        r.channels = channels;
+        for (samples) |s| {
+            const a = @abs(s);
+            if (a > r.peak) r.peak = a;
+        }
+    }
+};
+
+test "pullAudio returns null when the backend queued no event" {
+    const alloc = std.testing.allocator;
+    // Gate: needs the live streaming ASR backend and the Moonshine
+    // model on disk. Skips on a checkout without models or without
+    // the linked backend.
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
+    var rt = try runtime.Runtime.init(alloc, std.testing.io);
+    defer rt.deinit();
+    try rt.loadModel("moonshine-small", path, null);
+    var session = try rt.createSession("moonshine-small", .asr, .streaming, null, 0, 1);
+    defer session.deinit(alloc);
+    try session.streamStart(alloc, null);
+    var pump = StreamPump{ .session = &session };
+    // Moonshine is a FINAL_RESULT family: it queues no events, so
+    // the drain sees an empty queue — null, not an error.
+    try std.testing.expect(try pump.pullAudio(alloc) == null);
+    // No streamFinish here: finishing a stream with no audio
+    // pushed errors in the backend (an empty stream has no result
+    // to finish). The session deinit destroys the handle, which
+    // cleans up the unfinished stream.
+}
+
+test "streamTts on a final_result family does not hang and reports no audio honestly" {
+    const alloc = std.testing.allocator;
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
+    var rt = try runtime.Runtime.init(alloc, std.testing.io);
+    defer rt.deinit();
+    try rt.loadModel("moonshine-small", path, null);
+    var session = try rt.createSession("moonshine-small", .asr, .streaming, null, 0, 1);
+    defer session.deinit(alloc);
+    try session.streamStart(alloc, null);
+    var pump = StreamPump{ .session = &session };
+    var rec = TtsChunkRecorder{};
+    // Moonshine is final_result and its finish result carries no
+    // audio: the drain is skipped by policy, and the helper must
+    // either error (no audio in the finish result) or deliver
+    // nothing — never hang, never claim success with phantom audio.
+    // The caller treats 0 delivered as "skip the sentence".
+    if (pump.streamTts(alloc, std.testing.io, TtsChunkRecorder.record, &rec, null)) |delivered| {
+        try std.testing.expectEqual(@as(usize, 0), delivered);
+        try std.testing.expectEqual(@as(usize, 0), rec.count);
+    } else |_| {}
+}
+
+test "streamTts delivers audio chunks from a streaming tts model" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
+    // Honest skip on small machines (this VM): the 1.9 GB model
+    // cannot load here. Runs on the 16 GB CI runner, where it also
+    // answers whether Qwen3-TTS emits incremental audio: the chunk
+    // count is printed (pull_events + >1 chunk = incremental;
+    // 1 chunk / finish-only = buffered). The test asserts the
+    // mechanism (audio arrives, non-silent), not the chunk count.
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return error.SkipZigTest;
+    switch (oneapi.FitCheck.check(alloc, io, st.size)) {
+        .fits => {},
+        else => return error.SkipZigTest,
+    }
+    var rt = try runtime.Runtime.init(alloc, io);
+    defer rt.deinit();
+    try rt.loadModel("qwen3-tts-0.6b", path, null);
+    var session = try rt.createSession("qwen3-tts-0.6b", .tts, .streaming, null, 0, 1);
+    defer session.deinit(alloc);
+    var ref_wav = runtime.loadReferenceWav(alloc, io, "assets/voices/demo-voice.wav");
+    defer if (ref_wav) |*w| w.deinit(alloc);
+    // Mirror the CLI's proven request exactly: the config's voice
+    // and the reference clip WITH its transcript (both-or-neither —
+    // a reference clip without its transcript makes streamStart
+    // fail in the backend). An arbitrary voice ("v1") and a null
+    // reference_text are not a valid TTS request.
+    const req = runtime.Request{
+        .task = .tts,
+        .mode = .streaming,
+        .text = "hello",
+        .language = "en",
+        .voice = "liberian-voice-01",
+        .reference_audio = if (ref_wav) |w| w.samples else null,
+        .reference_rate = if (ref_wav) |w| w.sample_rate else 24000,
+        .reference_channels = if (ref_wav) |w| w.channels else 1,
+        .reference_text = "Hello, this is Sando, your Liberian voice. I can hear you, and I can speak.",
+    };
+    try session.streamStart(alloc, req);
+    var pump = StreamPump{ .session = &session };
+    var rec = TtsChunkRecorder{};
+    const delivered = try pump.streamTts(alloc, io, TtsChunkRecorder.record, &rec, null);
+    std.debug.print("\nqwen3 streaming tts: {d} chunk(s), {d} samples @ {d} Hz, peak {d:.3}\n", .{ rec.count, delivered, rec.sample_rate, rec.peak });
+    try std.testing.expect(delivered > 0);
+    try std.testing.expectEqual(delivered, rec.total_samples);
+    try std.testing.expect(rec.peak > 0.01);
+    try std.testing.expectEqual(@as(u32, 24000), rec.sample_rate);
 }

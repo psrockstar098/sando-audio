@@ -1229,7 +1229,11 @@ pub const Server = struct {
     fn handleInfer(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, raw_target: []const u8) !void {
         const task = queryValue(raw_target, "task") orelse "asr";
         if (std.mem.eql(u8, task, "vad")) return self.handleInferVad(alloc, req);
-        if (std.mem.eql(u8, task, "tts")) return self.handleInferTts(alloc, req, raw_target);
+        if (std.mem.eql(u8, task, "tts")) {
+            if (std.mem.eql(u8, queryValue(raw_target, "mode") orelse "offline", "streaming"))
+                return self.handleInferTtsStreaming(alloc, req, raw_target);
+            return self.handleInferTts(alloc, req, raw_target);
+        }
         if (!std.mem.eql(u8, task, "asr")) {
             return self.respondError(alloc, req, .bad_request, "task must be one of asr, tts, vad");
         }
@@ -1630,6 +1634,177 @@ pub const Server = struct {
             .keep_alive = false,
             .extra_headers = &.{.{ .name = "content-type", .value = "audio/wav" }},
         });
+    }
+
+    /// Context for the streaming TTS chunk adapter (Feature 2):
+    /// the chunked-response writer, an accumulator holding the whole
+    /// streamed audio for the cache put, and the rate/channels the
+    /// chunks carried. `cache_ok` goes false when an accumulation
+    /// fails — the streamed audio already went out, so the cache
+    /// put is skipped, not the response.
+    const TtsStreamPcmCtx = struct {
+        alloc: std.mem.Allocator,
+        bw: *std.http.BodyWriter,
+        audio: std.ArrayList(f32) = .empty,
+        sample_rate: u32 = 24000,
+        channels: u8 = 1,
+        cache_ok: bool = true,
+
+        fn chunk(ctx: *anyopaque, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+            const c: *TtsStreamPcmCtx = @ptrCast(@alignCast(ctx));
+            // Write the chunk as s16 PCM (same quantisation as
+            // audio.writeWav's pcm16: clamp, round(s * 32767)).
+            const pcm = try c.alloc.alloc(u8, samples.len * 2);
+            defer c.alloc.free(pcm);
+            for (samples, 0..) |s, i| {
+                const clamped = @max(-1.0, @min(1.0, s));
+                const v: i16 = @intFromFloat(@round(clamped * 32767.0));
+                std.mem.writeInt(i16, pcm[i * 2 ..][0..2], v, .little);
+            }
+            try c.bw.writer.writeAll(pcm);
+            if (c.cache_ok) {
+                c.audio.appendSlice(c.alloc, samples) catch {
+                    c.cache_ok = false;
+                    c.audio.clearRetainingCapacity();
+                };
+            }
+            c.sample_rate = sample_rate;
+            c.channels = channels;
+        }
+    };
+
+    /// Streaming TTS (Feature 2): POST /v1/infer?task=tts&mode=streaming.
+    /// The response streams raw PCM16 (24 kHz, mono, little-endian)
+    /// as chunked transfer — no WAV header (a stream has no total
+    /// length up front); the format is in the x-sample-rate /
+    /// x-channels headers, and the engine's TTS output is always
+    /// 24 kHz mono. A cache hit streams the cached audio without
+    /// loading the model (Feature 7, same as offline). A fresh
+    /// streaming session is created per request (the model stays
+    /// loaded, Fix 3) and dropped at the end, so no re-arm state
+    /// can go stale; the reference clip is decoded per request
+    /// (small, and it keeps the streaming path off the shared TTS
+    /// session — no tts_mu held across the drain). Mid-stream
+    /// errors cannot become a 500 (headers are sent): the stream
+    /// just ends (the client sees a truncated body) and the failure
+    /// is recorded in the metrics' last_error.
+    fn handleInferTtsStreaming(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, raw_target: []const u8) !void {
+        if (self.eng == null)
+            return self.respondError(alloc, req, .engine_unavailable, "no engine configured — start the server with a config file");
+        const eng = &self.eng.?;
+        var text: ?[]const u8 = queryValue(raw_target, "text");
+        if (text == null) {
+            if (try self.readJsonBody(alloc, req)) |body| {
+                if (oneapi.parseJsonBody(oneapi.AskRequest, alloc, body)) |parsed| {
+                    defer parsed.deinit();
+                    text = parsed.value.text;
+                }
+            }
+        }
+        const speak = text orelse
+            return self.respondError(alloc, req, .bad_request, "tts needs text (JSON {\"text\": \"...\"} or ?text=...)");
+        const lang = queryValue(raw_target, "language") orelse "en";
+        const tts_model = pickModel(&eng.cfg, null, .tts) orelse
+            return self.respondError(alloc, req, .tts_unavailable, "no tts model configured");
+        // Cache key voice: the model's voice, or the same "v1"
+        // default the conversation path uses.
+        const voice = tts_model.voice orelse "v1";
+        // Cache first (same as offline): a hit answers even on a
+        // machine too small to load the model.
+        if (self.cache.getTts(voice, lang, "infer", speak) catch null) |hit| {
+            const samples = try alloc.dupe(f32, hit.samples);
+            const rate = try std.fmt.allocPrint(alloc, "{d}", .{hit.sample_rate});
+            const chans = try std.fmt.allocPrint(alloc, "{d}", .{hit.channels});
+            var buf: [4096]u8 = undefined;
+            var bw = try req.respondStreaming(&buf, .{
+                .respond_options = .{
+                    .status = .ok,
+                    .keep_alive = false,
+                    .extra_headers = &.{
+                        .{ .name = "content-type", .value = "audio/pcm" },
+                        .{ .name = "x-sample-rate", .value = rate },
+                        .{ .name = "x-channels", .value = chans },
+                    },
+                },
+            });
+            var stream_ctx = TtsStreamPcmCtx{ .alloc = alloc, .bw = &bw };
+            defer stream_ctx.audio.deinit(alloc);
+            try TtsStreamPcmCtx.chunk(&stream_ctx, samples, hit.sample_rate, hit.channels);
+            try bw.end();
+            return;
+        }
+        const size = models.fileSize(self.io, tts_model.file) catch 0;
+        switch (oneapi.FitCheck.check(alloc, self.io, size)) {
+            .too_big => |free| {
+                const msg = try std.fmt.allocPrint(alloc, "tts model {s} is {d} MB but only {d} MB is free — this machine cannot load it", .{
+                    tts_model.name, size >> 20, free >> 20,
+                });
+                return self.respondError(alloc, req, .tts_unavailable, msg);
+            },
+            .unknown => {},
+            .fits => {},
+        }
+        eng.loadModelsForTask(.tts) catch |err| {
+            self.tts_failed = true;
+            self.tts_error = @errorName(err);
+            const msg = try std.fmt.allocPrint(alloc, "cannot load tts model {s} ({t})", .{ tts_model.name, err });
+            return self.respondError(alloc, req, .tts_unavailable, msg);
+        };
+        var ref_wav = runtime.loadReferenceWav(alloc, self.io, tts_model.reference_wav);
+        defer if (ref_wav) |*w| w.deinit(alloc);
+        const request = runtime.Request{
+            .task = .tts,
+            .mode = .streaming,
+            .text = speak,
+            .language = lang,
+            .voice = tts_model.voice,
+            .reference_audio = if (ref_wav) |w| w.samples else null,
+            .reference_rate = if (ref_wav) |w| w.sample_rate else 24000,
+            .reference_channels = if (ref_wav) |w| w.channels else 1,
+            .reference_text = tts_model.reference_text,
+        };
+        var session = eng.createSession(tts_model.name, .tts, .streaming) catch |err| {
+            const msg = try std.fmt.allocPrint(alloc, "TTS unavailable: {t}", .{err});
+            return self.respondError(alloc, req, .tts_unavailable, msg);
+        };
+        // Deinit with the SERVER allocator (same leak lesson as the
+        // ASR streaming handler: the arena's free is a no-op).
+        defer session.deinit(self.alloc);
+        session.streamStart(alloc, request) catch |err| {
+            const msg = try std.fmt.allocPrint(alloc, "TTS stream failed to start ({t})", .{err});
+            return self.respondError(alloc, req, .internal, msg);
+        };
+        var buf: [4096]u8 = undefined;
+        var bw = try req.respondStreaming(&buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .keep_alive = false,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "audio/pcm" },
+                    .{ .name = "x-sample-rate", .value = "24000" },
+                    .{ .name = "x-channels", .value = "1" },
+                },
+            },
+        });
+        var stream_ctx = TtsStreamPcmCtx{ .alloc = alloc, .bw = &bw };
+        defer stream_ctx.audio.deinit(alloc);
+        var pump = streaming.StreamPump{ .session = &session };
+        const delivered = pump.streamTts(alloc, self.io, TtsStreamPcmCtx.chunk, &stream_ctx, null) catch {
+            // Headers are sent: the stream just ends (truncated
+            // body). Record the failure in the metrics; the client
+            // sees a short stream. A partial cache put would serve
+            // truncated audio, so it is skipped here.
+            self.metrics.setLastError("tts_streaming_failed");
+            try bw.end();
+            return;
+        };
+        _ = delivered;
+        // Cache the streamed audio (best effort, like offline) so
+        // a repeat request is a cache hit.
+        if (stream_ctx.cache_ok and stream_ctx.audio.items.len > 0) {
+            self.cache.putTts(voice, lang, "infer", speak, stream_ctx.audio.items, stream_ctx.sample_rate, stream_ctx.channels) catch {};
+        }
+        try bw.end();
     }
 
     fn handleMetrics(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request) !void {
@@ -2774,4 +2949,101 @@ test "sessions evict the oldest at the cap" {
         defer alloc.free(r.body);
         try std.testing.expectEqual(@as(u16, 200), r.status);
     }
+}
+
+test "integration: streaming tts returns honest 503 when the model does not fit" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "qwen3-tts-0.6b"
+        \\kind = "tts"
+        \\file = "models/does-not-exist-tts.gguf"
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // The FitCheck / load guard must run before any model load on
+    // the streaming path too — the same honest 503 as offline.
+    for (0..2) |_| {
+        const r = try testRequestRetry(alloc, io, port, "POST /v1/infer?task=tts&mode=streaming&text=hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 503), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"code\":\"tts_unavailable\"") != null);
+    }
+    {
+        const r = try testRequestRetry(alloc, io, port, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+    }
+}
+
+test "integration: streaming tts serves a cached clip as raw pcm without loading" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const model_path = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, model_path, .{}) catch return error.SkipZigTest;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "qwen3-tts-0.6b"
+        \\kind = "tts"
+        \\file = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf"
+        \\voice = "liberian-voice-01"
+        \\reference_wav = "assets/voices/demo-voice.wav"
+        \\reference_text = "Hello, this is Sando, your Liberian voice. I can hear you, and I can speak."
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // Pre-populate the server cache: 240 samples of a flat 0.5 tone.
+    var cached_samples: [240]f32 = undefined;
+    @memset(&cached_samples, 0.5);
+    try server.cache.putTts("liberian-voice-01", "en", "infer", "hello", &cached_samples, 24000, 1);
+
+    const body = "{\"text\":\"hello\"}";
+    const req = try std.fmt.allocPrint(alloc, "POST /v1/infer?task=tts&mode=streaming HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer alloc.free(req);
+    const r = try testRequestFull(alloc, io, port, req);
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    // Raw PCM, not a WAV: no RIFF header. The body is chunked
+    // (testRequestFull does not de-chunk), so the expected PCM
+    // bytes are found inside the framing, not as the whole body.
+    try std.testing.expect(!std.mem.startsWith(u8, r.body, "RIFF"));
+    var expected_pcm: [480]u8 = undefined;
+    for (0..240) |i| {
+        // 0.5 -> round(0.5 * 32767) = 16384, little-endian.
+        std.mem.writeInt(u16, expected_pcm[i * 2 ..][0..2], 16384, .little);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, r.body, &expected_pcm) != null);
+    // No model load and no session: the cache served the request.
+    try std.testing.expect(server.tts == null);
+    try std.testing.expectEqual(@as(u64, 0), server.eng.?.rt.loads);
 }

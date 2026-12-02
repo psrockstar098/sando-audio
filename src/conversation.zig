@@ -33,10 +33,12 @@ const audiocpp = @import("audiocpp.zig");
 const brain = @import("brain.zig");
 const cache = @import("cache.zig");
 const lang = @import("language.zig");
+const oneapi = @import("oneapi.zig");
 const persona = @import("persona.zig");
 const pulse = @import("pulse.zig");
 const reflex = @import("reflex.zig");
 const runtime = @import("runtime.zig");
+const streaming = @import("streaming.zig");
 
 /// A sentence longer than this without a terminator is cut at the
 /// last space before the cap (streaming brains can ramble).
@@ -660,7 +662,42 @@ pub const Conversation = struct {
             .ran;
     }
 
-    /// Speak one sentence: cache first (no model needed), else the
+    /// Context for the streaming TTS chunk adapter (Feature 2): the
+/// conversation (for on_tts_audio + error counting), the sentence
+/// being spoken, and an accumulator holding the whole streamed
+/// audio for the cache put (the offline path caches a.samples; the
+/// streaming path must rebuild it from chunks). `cache_ok` goes
+/// false when an accumulation fails — the delivery already
+/// happened, so the cache put is skipped, not the sentence.
+const TtsStreamCtx = struct {
+    conv: *Conversation,
+    sentence: []const u8,
+    audio: std.ArrayList(f32) = .empty,
+    sample_rate: u32 = 24000,
+    channels: u8 = 1,
+    cache_ok: bool = true,
+
+    fn chunk(ctx: *anyopaque, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+        const c: *TtsStreamCtx = @ptrCast(@alignCast(ctx));
+        // Delivery errors are recorded, never fatal to the turn
+        // (same as the offline path).
+        if (c.conv.on_tts_audio) |f| {
+            f(c.conv.tts_audio_ctx.?, c.sentence, samples, sample_rate, channels) catch {
+                c.conv.turn_tts_errors += 1;
+            };
+        }
+        if (c.cache_ok) {
+            c.audio.appendSlice(c.conv.alloc, samples) catch {
+                c.cache_ok = false;
+                c.audio.clearRetainingCapacity();
+            };
+        }
+        c.sample_rate = sample_rate;
+        c.channels = channels;
+    }
+};
+
+/// Speak one sentence: cache first (no model needed), else the
     /// TTS session, else count it as skipped. Audio is delivered
     /// through `on_tts_audio` when set.
     fn speakSentence(self: *Conversation, sentence: []const u8) !void {
@@ -687,7 +724,7 @@ pub const Conversation = struct {
         const ref_wav = self.ref_wav;
         const req = runtime.Request{
             .task = .tts,
-            .mode = .offline,
+            .mode = tts.mode,
             .text = sentence,
             .language = self.session.language,
             .voice = self.session.voice,
@@ -696,6 +733,9 @@ pub const Conversation = struct {
             .reference_channels = if (ref_wav) |w| w.channels else 1,
             .reference_text = self.session.reference_text,
         };
+        if (tts.mode == .streaming) {
+            return self.speakSentenceStreaming(sentence, tts, req);
+        }
         // A failed sentence must not kill the turn: count it as
         // skipped and keep delivering the text reply and the other
         // sentences (Fix 8). Only a real cancellation still aborts.
@@ -717,6 +757,40 @@ pub const Conversation = struct {
             f(self.tts_audio_ctx.?, sentence, a.samples, a.sample_rate, a.channels) catch {
                 self.turn_tts_errors += 1;
             };
+        }
+        self.turn_spoken += 1;
+    }
+
+    /// Streaming TTS (Feature 2): drain chunks as the backend
+    /// produces them; each chunk goes to on_tts_audio as it arrives
+    /// (and, for the live path, into output_ring via the caller's
+    /// TtsAudioFn). A failed stream counts the sentence skipped
+    /// (Fix 8); only a real cancellation aborts. 0 delivered means
+    /// the synthesis produced no audio: also skipped, never
+    /// counted spoken. The streamed audio is cached (like the
+    /// offline path) so a repeat sentence is a cache hit.
+    fn speakSentenceStreaming(self: *Conversation, sentence: []const u8, tts: *runtime.Session, req: runtime.Request) !void {
+        tts.streamStart(self.alloc, req) catch |err| {
+            if (err == error.Cancelled) return err;
+            self.turn_skipped += 1;
+            return;
+        };
+        var pump = streaming.StreamPump{ .session = tts };
+        var stream_ctx = TtsStreamCtx{ .conv = self, .sentence = sentence };
+        defer stream_ctx.audio.deinit(self.alloc);
+        const delivered = pump.streamTts(self.alloc, self.io, TtsStreamCtx.chunk, &stream_ctx, &self.cancel_requested) catch |err| {
+            if (err == error.Cancelled) return err;
+            self.turn_skipped += 1;
+            return;
+        };
+        if (delivered == 0) {
+            self.turn_skipped += 1;
+            return;
+        }
+        if (self.cache) |c| {
+            if (stream_ctx.cache_ok and stream_ctx.audio.items.len > 0) {
+                try c.putTts(self.session.voice, self.session.language, "conversation", sentence, stream_ctx.audio.items, stream_ctx.sample_rate, stream_ctx.channels);
+            }
         }
         self.turn_spoken += 1;
     }
@@ -1618,4 +1692,96 @@ test "a failing tts sentence does not abort the text turn" {
     try std.testing.expect(result.reply.len > 0);
     try std.testing.expect(result.sentences_skipped > 0);
     try std.testing.expectEqual(@as(u32, 0), result.sentences_spoken);
+}
+
+test "speakSentence with a streaming session that yields no audio skips the sentence and the turn continues" {
+    const alloc = std.testing.allocator;
+    // Gate: needs the live backend and the Moonshine model on disk.
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
+    var rt = try runtime.Runtime.init(alloc, std.testing.io);
+    defer rt.deinit();
+    try rt.loadModel("moonshine-small", path, null);
+    // A STREAMING session (mode .streaming) wired as the TTS
+    // session: speakSentence takes the streaming branch, whose
+    // policy is final_result and whose finish carries no audio —
+    // the sentence must be skipped, never hang, never abort the turn.
+    var stream_session = try rt.createSession("moonshine-small", .asr, .streaming, null, 0, 1);
+    defer stream_session.deinit(alloc);
+    var mock = brain.MockBrain{};
+    var conv = try Conversation.init(alloc, std.testing.io, mock.asBrain(), "v1", "en");
+    defer conv.deinit();
+    conv.tts = &stream_session;
+    var result = try conv.processText("hello");
+    defer result.deinit(alloc);
+    try std.testing.expect(result.brain == .ran);
+    try std.testing.expect(result.reply.len > 0);
+    try std.testing.expect(result.sentences_skipped > 0);
+    try std.testing.expectEqual(@as(u32, 0), result.sentences_spoken);
+}
+
+/// Records streaming TTS deliveries, for the streaming test.
+const StreamTtsRec = struct {
+    calls: usize = 0,
+    total_samples: usize = 0,
+    peak: f32 = 0,
+
+    fn deliver(ctx: *anyopaque, sentence: []const u8, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+        _ = sentence;
+        _ = sample_rate;
+        _ = channels;
+        const r: *StreamTtsRec = @ptrCast(@alignCast(ctx));
+        r.calls += 1;
+        r.total_samples += samples.len;
+        for (samples) |s| {
+            const a = @abs(s);
+            if (a > r.peak) r.peak = a;
+        }
+    }
+};
+
+test "speakSentence streams tts chunks to on_tts_audio per chunk" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // Gate: needs the live backend and the Qwen3-TTS model on disk,
+    // and a machine big enough to load it. Skips on this VM (the
+    // 1.9 GB model does not fit); runs on the 16 GB CI runner.
+    // One short sentence, so the test runs one synthesis, not three.
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return error.SkipZigTest;
+    switch (oneapi.FitCheck.check(alloc, io, st.size)) {
+        .fits => {},
+        else => return error.SkipZigTest,
+    }
+    var rt = try runtime.Runtime.init(alloc, io);
+    defer rt.deinit();
+    try rt.loadModel("qwen3-tts-0.6b", path, null);
+    var tts_session = try rt.createSession("qwen3-tts-0.6b", .tts, .streaming, null, 0, 1);
+    defer tts_session.deinit(alloc);
+    var mock = brain.MockBrain{ .default_reply = "Hi." };
+    var conv = try Conversation.init(alloc, io, mock.asBrain(), "liberian-voice-01", "en");
+    defer conv.deinit();
+    // Qwen3-TTS Base cannot speak without a reference clip, and the
+    // clip needs its transcript (both-or-neither — a clip without
+    // its transcript makes streamStart fail in the backend). Mirror
+    // the CLI's proven request: the config's voice + the demo clip
+    // + its transcript.
+    conv.session.reference_wav = "assets/voices/demo-voice.wav";
+    conv.session.reference_text = "Hello, this is Sando, your Liberian voice. I can hear you, and I can speak.";
+    conv.tts = &tts_session;
+    var rec = StreamTtsRec{};
+    conv.on_tts_audio = StreamTtsRec.deliver;
+    conv.tts_audio_ctx = &rec;
+    var result = try conv.processText("xyzzy");
+    defer result.deinit(alloc);
+    std.debug.print("\nstreaming speakSentence: {d} on_tts_audio call(s), {d} samples, peak {d:.3}\n", .{ rec.calls, rec.total_samples, rec.peak });
+    try std.testing.expect(result.brain == .ran);
+    try std.testing.expect(result.reply.len > 0);
+    try std.testing.expect(rec.calls > 0);
+    try std.testing.expect(rec.total_samples > 0);
+    try std.testing.expect(rec.peak > 0.01);
+    try std.testing.expect(result.sentences_spoken > 0);
 }

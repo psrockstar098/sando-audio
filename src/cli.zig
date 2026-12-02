@@ -1010,6 +1010,28 @@ fn pickModel(cfg: *const config.Config, wanted: ?[]const u8, task: runtime.TaskK
     return null;
 }
 
+/// Context for the streaming TTS chunk adapter in cmdRun (Feature
+/// 2): accumulates the streamed audio for the WAV write-out and
+/// the cache put, and reports each chunk as it arrives (same
+/// buffered `out` channel as the ASR partials).
+const CliTtsStreamCtx = struct {
+    alloc: std.mem.Allocator,
+    out: *std.Io.Writer,
+    audio: std.ArrayList(f32) = .empty,
+    sample_rate: u32 = 24000,
+    channels: u8 = 1,
+    count: usize = 0,
+
+    fn chunk(ctx: *anyopaque, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+        const c: *CliTtsStreamCtx = @ptrCast(@alignCast(ctx));
+        c.count += 1;
+        try c.out.print("chunk: {d} samples @ {d} Hz\n", .{ samples.len, sample_rate });
+        try c.audio.appendSlice(c.alloc, samples);
+        c.sample_rate = sample_rate;
+        c.channels = channels;
+    }
+};
+
 fn cmdRun(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: RunOpts) !u8 {
     // Usage checks before the engine starts, so a missing --text/--wav is
     // a usage error (2), not a runtime failure (1).
@@ -1104,13 +1126,34 @@ fn cmdRun(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: RunOp
                 .reference_channels = if (ref_wav) |w| w.channels else 1,
                 .reference_text = model.reference_text,
             };
-            var resp: runtime.Response = undefined;
             if (opts.mode == .streaming) {
+                // Streaming TTS (Feature 2): drain chunks as the
+                // backend produces them instead of calling
+                // streamFinish immediately after streamStart. Each
+                // chunk is reported as it arrives; the accumulated
+                // audio is written out as a WAV at the end (a WAV
+                // header needs the total length up front).
                 try session.streamStart(alloc, req);
-                resp = try session.streamFinish();
-            } else {
-                resp = try session.run(io, alloc, req);
+                var pump = streaming.StreamPump{ .session = &session };
+                var stream_ctx = CliTtsStreamCtx{ .alloc = alloc, .out = out };
+                defer stream_ctx.audio.deinit(alloc);
+                const delivered = try pump.streamTts(alloc, io, CliTtsStreamCtx.chunk, &stream_ctx, null);
+                if (delivered == 0) {
+                    std.debug.print("streaming tts produced no audio\n", .{});
+                    return 1;
+                }
+                if (opts.cache) {
+                    const voice = opts.voice orelse model.voice orelse "default";
+                    const lang = model.language orelse "en";
+                    try smart_cache.putTts(voice, lang, "cli-run", text, stream_ctx.audio.items, stream_ctx.sample_rate, stream_ctx.channels);
+                }
+                const path = opts.wav_out orelse "out.wav";
+                try audio.writeWavFile(alloc, io, path, stream_ctx.audio.items, stream_ctx.sample_rate, stream_ctx.channels, .pcm16);
+                try out.print("wrote {s} ({d} samples @ {d} Hz, {d} chunk(s) streamed)\n", .{ path, stream_ctx.audio.items.len, stream_ctx.sample_rate, stream_ctx.count });
+                try out.flush();
+                return 0;
             }
+            var resp = try session.run(io, alloc, req);
             defer resp.deinit();
             if (opts.cache) {
                 const a = try resp.audio();
