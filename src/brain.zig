@@ -21,9 +21,10 @@
 //!   cancellation and streaming: it may call `on_chunk` as it
 //!   produces text and returns the full reply.
 //!
-//! Cancellation: `reply` takes an optional `*const bool` flag. A
-//! brain checks it between chunks and returns `error.Cancelled`
-//! when set — that is how a barge-in stops a reply mid-stream.
+//! Cancellation: `reply` takes an optional atomic flag. A brain
+//! checks it between chunks and returns `error.Cancelled` when
+//! set — that is how a barge-in stops a reply mid-stream. Atomic
+//! so any thread can set it while the brain streams (Fix 6).
 //! The caller owns the returned reply slice (allocated with the
 //! `alloc` passed to `reply`).
 
@@ -48,15 +49,17 @@ pub const Brain = struct {
         /// Stream the reply for `prompt`. Chunks arrive via
         /// `on_chunk` as they are produced; the full reply text is
         /// returned (owned by the caller, allocated with `alloc`).
-        /// `cancel`, when non-null, is polled between chunks: when
-        /// it becomes true the brain stops and returns
-        /// `error.Cancelled`.
+        /// `cancel`, when non-null, is an atomic flag polled
+        /// between chunks: when it becomes true the brain stops
+        /// and returns `error.Cancelled`. Atomic so any thread —
+        /// the TTS worker, the server's interrupt path — can set
+        /// it while the brain streams (Fix 6).
         reply: *const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
             io: std.Io,
             prompt: []const u8,
-            cancel: ?*const bool,
+            cancel: ?*const std.atomic.Value(bool),
             chunk_ctx: *anyopaque,
             on_chunk: ChunkFn,
         ) anyerror![]const u8,
@@ -71,7 +74,7 @@ pub const Brain = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         prompt: []const u8,
-        cancel: ?*const bool,
+        cancel: ?*const std.atomic.Value(bool),
         chunk_ctx: *anyopaque,
         on_chunk: ChunkFn,
     ) anyerror![]const u8 {
@@ -180,7 +183,7 @@ pub const MockBrain = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         prompt: []const u8,
-        cancel: ?*const bool,
+        cancel: ?*const std.atomic.Value(bool),
         chunk_ctx: *anyopaque,
         on_chunk: ChunkFn,
     ) anyerror![]const u8 {
@@ -193,7 +196,7 @@ pub const MockBrain = struct {
         var first = true;
         while (it.next()) |word| {
             if (cancel) |c| {
-                if (c.*) return error.Cancelled;
+                if (c.load(.acquire)) return error.Cancelled;
             }
             if (first) {
                 try on_chunk(chunk_ctx, word);
@@ -248,10 +251,16 @@ fn lastUserTurn(prompt: []const u8) []const u8 {
 /// calling `on_chunk` as it produces text (the chunks it emits are
 /// what the conversation speaks sentence by sentence); it returns
 /// the full reply (owned by the caller, allocated with `alloc`).
+/// Host callback: produce the reply for `prompt`. `cancel` is
+/// the same atomic flag the brain interface carries (Fix 6): the
+/// host polls it between chunks and stops with `error.Cancelled`
+/// when it becomes true, so an interruption can stop a host brain
+/// mid-stream instead of waiting for the whole reply.
 pub const AgentCallback = *const fn (
     ctx: *anyopaque,
     alloc: std.mem.Allocator,
     prompt: []const u8,
+    cancel: ?*const std.atomic.Value(bool),
     chunk_ctx: *anyopaque,
     on_chunk: ChunkFn,
 ) anyerror![]const u8;
@@ -283,14 +292,13 @@ pub const AgentBrain = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         prompt: []const u8,
-        cancel: ?*const bool,
+        cancel: ?*const std.atomic.Value(bool),
         chunk_ctx: *anyopaque,
         on_chunk: ChunkFn,
     ) anyerror![]const u8 {
         _ = io;
-        _ = cancel; // the host callback owns cancellation
         const self: *AgentBrain = @ptrCast(@alignCast(ptr));
-        return self.callback(self.ctx, alloc, prompt, chunk_ctx, on_chunk);
+        return self.callback(self.ctx, alloc, prompt, cancel, chunk_ctx, on_chunk);
     }
 };
 
@@ -528,13 +536,13 @@ pub const HttpBrain = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         prompt: []const u8,
-        cancel: ?*const bool,
+        cancel: ?*const std.atomic.Value(bool),
         chunk_ctx: *anyopaque,
         on_chunk: ChunkFn,
     ) anyerror![]const u8 {
         const self: *HttpBrain = @ptrCast(@alignCast(ptr));
         if (cancel) |c| {
-            if (c.*) return error.Cancelled;
+            if (c.load(.acquire)) return error.Cancelled;
         }
         const body = try buildChatRequest(alloc, self.model, prompt);
         defer alloc.free(body);
@@ -552,7 +560,7 @@ pub const HttpBrain = struct {
 const SendCtx = struct {
     parser: *SseParser,
     collector: *Collector,
-    cancel: ?*const bool,
+    cancel: ?*const std.atomic.Value(bool),
 };
 
 /// `Sender` byte callback: check the cancel flag, then feed the SSE
@@ -560,7 +568,7 @@ const SendCtx = struct {
 fn httpBytesChunk(ctx: *anyopaque, bytes: []const u8) anyerror!void {
     const c: *SendCtx = @ptrCast(@alignCast(ctx));
     if (c.cancel) |flag| {
-        if (flag.*) return error.Cancelled;
+        if (flag.load(.acquire)) return error.Cancelled;
     }
     try c.parser.feed(bytes, c.collector, collectorChunk);
 }
@@ -659,8 +667,35 @@ test "mock brain stops on cancel" {
     const b = mock.asBrain();
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
-    const cancelled = true;
+    var cancelled = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Cancelled, b.reply(alloc, std.testing.io, "User: hello\nAssistant:", &cancelled, &collector, collectorChunk));
+}
+
+test "cancel set from another thread stops a streaming brain" {
+    const alloc = std.testing.allocator;
+    // A long reply (20,000 words) so the brain streams long enough
+    // for a second thread to set the flag mid-stream. With a plain
+    // bool this is a data race; the atomic makes it safe.
+    const long = try alloc.alloc(u8, 20_000 * 5);
+    defer alloc.free(long);
+    for (0..20_000) |i| @memcpy(long[i * 5 ..][0..5], "word ");
+    var mock = MockBrain{ .default_reply = long };
+    const b = mock.asBrain();
+    var cancelled = std.atomic.Value(bool).init(false);
+    const Setter = struct {
+        fn run(flag: *std.atomic.Value(bool)) void {
+            std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+            flag.store(true, .release);
+        }
+    };
+    const setter = try std.Thread.spawn(.{}, Setter.run, .{&cancelled});
+    var collector = Collector.init(alloc, null, null);
+    defer collector.deinit();
+    // "xyzzy" matches no rule, so the brain streams default_reply
+    // (the 20,000-word text) instead of a short scripted reply.
+    const result = b.reply(alloc, std.testing.io, "User: xyzzy\nAssistant:", &cancelled, &collector, collectorChunk);
+    setter.join();
+    try std.testing.expectError(error.Cancelled, result);
 }
 
 test "sse parser handles split feeds, done marker and keepalives" {
@@ -731,7 +766,8 @@ test "http brain sends an openai-compatible request and streams the reply" {
 test "agent brain calls the host callback" {
     const alloc = std.testing.allocator;
     const Ctx = struct {
-        fn cb(ctx: *anyopaque, cb_alloc: std.mem.Allocator, prompt: []const u8, chunk_ctx: *anyopaque, on_chunk: ChunkFn) anyerror![]const u8 {
+        fn cb(ctx: *anyopaque, cb_alloc: std.mem.Allocator, prompt: []const u8, cancel: ?*const std.atomic.Value(bool), chunk_ctx: *anyopaque, on_chunk: ChunkFn) anyerror![]const u8 {
+            _ = cancel;
             _ = ctx;
             try std.testing.expect(std.mem.indexOf(u8, prompt, "hello") != null);
             try on_chunk(chunk_ctx, "host ");

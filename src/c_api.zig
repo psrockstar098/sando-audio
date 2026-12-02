@@ -403,19 +403,31 @@ const AgentHolder = struct {
 };
 
 /// Adapt the C callback to the Zig AgentCallback: the whole reply
-/// arrives as one chunk, then the owned reply is returned.
+/// arrives as one chunk, then the owned reply is returned. The C
+/// callback is one-shot (no streaming), so it cannot poll cancel
+/// mid-reply — the adapter checks the atomic flag before calling
+/// it and after it returns, and reports Cancelled instead of
+/// delivering a reply that arrived after a cancellation (Fix 6).
+/// The C ABI (AgentReplyFn) is unchanged.
 fn agentReplyAdapter(
     ctx: *anyopaque,
     alloc: std.mem.Allocator,
     prompt: []const u8,
+    cancel: ?*const std.atomic.Value(bool),
     chunk_ctx: *anyopaque,
     on_chunk: brain.ChunkFn,
 ) anyerror![]const u8 {
+    if (cancel) |c| {
+        if (c.load(.acquire)) return error.Cancelled;
+    }
     const holder: *AgentHolder = @ptrCast(@alignCast(ctx));
     const prompt_z = try alloc.allocSentinel(u8, prompt.len, 0);
     defer alloc.free(prompt_z);
     @memcpy(prompt_z[0..prompt.len], prompt);
     const reply_z = holder.cb(holder.ctx, prompt_z.ptr) orelse return error.AgentReplyFailed;
+    if (cancel) |c| {
+        if (c.load(.acquire)) return error.Cancelled;
+    }
     const reply = std.mem.span(reply_z);
     try on_chunk(chunk_ctx, reply);
     return try alloc.dupe(u8, reply);

@@ -834,6 +834,24 @@ pub const Server = struct {
         }, .{});
     }
 
+    /// Cancel a conversation's running turn from outside it
+    /// (Fix 6). Sets the conversation's atomic cancel flag without
+    /// taking the entry's mu, so it can stop a turn in flight even
+    /// while an ask holds that mu across processText. Returns
+    /// false when no conversation with that id exists. This is the
+    /// hook Feature 4's interrupt endpoint (POST
+    /// /v1/conversation/:id/interrupt) will call; a client
+    /// disconnect mid-turn is only visible at the response write,
+    /// after the turn is over, so there is no disconnect detector
+    /// here — the interrupt endpoint is the real consumer.
+    pub fn cancelConversation(self: *Server, id: []const u8) bool {
+        self.sessions_mu.lockUncancelable(self.io);
+        defer self.sessions_mu.unlock(self.io);
+        const entry = self.sessions.get(id) orelse return false;
+        entry.conv.cancel_requested.store(true, .release);
+        return true;
+    }
+
     fn handleConversationAsk(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, id: []const u8) !void {
         // Acquisition protocol (Fix 2): see handleConversationGet.
         // The entry's mu is held across processText, so two asks
@@ -1539,6 +1557,38 @@ test "integration: live loopback server, no engine, no key" {
     }
 }
 
+test "integration: cancelConversation sets the atomic flag from outside the turn" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, null, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const payload = "{\"language\":\"en\"}";
+    const req = try std.fmt.allocPrint(alloc, "POST /v1/conversation HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ payload.len, payload });
+    defer alloc.free(req);
+    const r = try testRequestRetry(alloc, io, port, req);
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 201), r.status);
+    const id_start = std.mem.indexOf(u8, r.body, "\"id\":\"").? + 6;
+    const id_end = std.mem.indexOfScalarPos(u8, r.body, id_start, '"').?;
+    const conv_id = try alloc.dupe(u8, r.body[id_start..id_end]);
+    defer alloc.free(conv_id);
+
+    // The cancel hook (Feature 4's interrupt endpoint will call
+    // this): sets the conversation's atomic flag without taking the
+    // entry's mu, so it can stop a turn in flight.
+    try std.testing.expect(server.cancelConversation(conv_id));
+    try std.testing.expect(!server.cancelConversation("no-such-conversation"));
+    server.sessions_mu.lockUncancelable(io);
+    const entry = server.sessions.get(conv_id).?;
+    server.sessions_mu.unlock(io);
+    try std.testing.expect(entry.conv.cancel_requested.load(.acquire));
+}
+
 test "integration: auth enforced when a key is configured" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -1580,12 +1630,18 @@ test "integration: tts model and session reused across requests" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     // Gate: needs the real 1.9 GB TTS model on disk and enough free
-    // RAM to load it. On the small dev VM this skips honestly (the
-    // live check runs on the 16 GB CI runner); a missing model file
-    // skips the same way on a fresh checkout.
+    // RAM to load it AND run it. The load needs the file plus
+    // working room for the session and inference buffers, so the
+    // gate requires the file size plus 1 GiB headroom — a bare
+    // file-size-vs-free check passes on machines that then fail
+    // the request-time FitCheck (seen on the dev VM: 1898 MB
+    // model, 1801 MB free at request time). On the small dev VM
+    // this skips honestly (the live check runs on the 16 GB CI
+    // runner); a missing model file skips the same way on a fresh
+    // checkout.
     const tts_path = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf";
     const size = models.fileSize(io, tts_path) catch return error.SkipZigTest;
-    switch (oneapi.FitCheck.check(alloc, io, size)) {
+    switch (oneapi.FitCheck.check(alloc, io, size + (1 << 30))) {
         .too_big => return error.SkipZigTest,
         .unknown, .fits => {},
     }
@@ -1621,6 +1677,16 @@ test "integration: tts model and session reused across requests" {
     for (0..2) |_| {
         const r = try testRequestRetry(alloc, io, port, "POST /v1/infer?task=tts&text=hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         defer alloc.free(r.body);
+        // The request-time FitCheck can still refuse the load when
+        // free RAM dips between this test's gate and the request
+        // (seen on the shared dev VM: free RAM swings by GBs in
+        // seconds). That refusal is the environment, not the code:
+        // skip, exactly as the gate does. Any other 503 (a load,
+        // session, or inference failure) is a real failure and
+        // still fails the test.
+        if (r.status == 503 and std.mem.indexOf(u8, r.body, "this machine cannot load it") != null) {
+            return error.SkipZigTest;
+        }
         try std.testing.expectEqual(@as(u16, 200), r.status);
         try std.testing.expect(r.body.len > 44);
         try std.testing.expect(std.mem.eql(u8, r.body[0..4], "RIFF"));

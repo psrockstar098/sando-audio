@@ -400,7 +400,12 @@ pub const Conversation = struct {
     reply_buf: std.ArrayList(u8) = .empty,
     chunker: SentenceChunker,
     streaming: bool = false,
-    cancel_requested: bool = false,
+    /// Set when the turn must stop (barge-in, server interrupt).
+    /// Atomic (Fix 6): the brain polls it between chunks, the TTS
+    /// worker polls it before each sentence, and the server sets
+    /// it from any thread while a turn runs. A plain bool here was
+    /// a data race across those threads.
+    cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     interrupt_consumed: bool = false,
     interrupt_text_owned: ?[]const u8 = null,
     turn_spoken: u32 = 0,
@@ -485,6 +490,13 @@ pub const Conversation = struct {
         self.tts_queue.clearRetainingCapacity();
     }
 
+    /// True when the turn was cancelled (barge-in or server
+    /// interrupt). The brain, the TTS worker and speakSentence all
+    /// poll this (Fix 6).
+    fn isCancelled(self: *const Conversation) bool {
+        return self.cancel_requested.load(.acquire);
+    }
+
     /// Mark the worker idle and wake anyone waiting on the queue
     /// state (drainTts, or a producer blocked on a full queue).
     fn ttsSentenceDone(self: *Conversation) void {
@@ -509,6 +521,18 @@ pub const Conversation = struct {
             if (self.tts_stop.load(.acquire)) {
                 // Turn over: the rest of the queue is stale — count
                 // it skipped, drop it, exit.
+                self.turn_skipped += @intCast(self.tts_queue.items.len);
+                for (self.tts_queue.items) |s| self.alloc.free(s);
+                self.tts_queue.clearRetainingCapacity();
+                self.tts_mu.unlock(self.io);
+                return;
+            }
+            if (self.isCancelled()) {
+                // Cancelled mid-turn (barge-in / interrupt): the
+                // queued sentences are stale — count them skipped,
+                // drop them, exit. The sentence in flight, if any,
+                // already finished; it was counted by its own
+                // speakSentence call.
                 self.turn_skipped += @intCast(self.tts_queue.items.len);
                 for (self.tts_queue.items) |s| self.alloc.free(s);
                 self.tts_queue.clearRetainingCapacity();
@@ -584,7 +608,7 @@ pub const Conversation = struct {
     }
 
     fn resetTurnState(self: *Conversation) void {
-        self.cancel_requested = false;
+        self.cancel_requested.store(false, .release);
         self.interrupt_consumed = false;
         if (self.interrupt_text_owned) |t| {
             self.alloc.free(t);
@@ -600,7 +624,7 @@ pub const Conversation = struct {
     /// after a barge-in. The sentence counters keep accumulating:
     /// the result reports the whole turn, interrupted leg included.
     fn resetForFollowUp(self: *Conversation) void {
-        self.cancel_requested = false;
+        self.cancel_requested.store(false, .release);
         self.interrupt_consumed = false;
         if (self.interrupt_text_owned) |t| {
             self.alloc.free(t);
@@ -627,6 +651,9 @@ pub const Conversation = struct {
     /// TTS session, else count it as skipped. Audio is delivered
     /// through `on_tts_audio` when set.
     fn speakSentence(self: *Conversation, sentence: []const u8) !void {
+        // Cancelled: do not start synthesis (or a cache delivery)
+        // for a sentence the turn no longer wants (Fix 6).
+        if (self.isCancelled()) return error.Cancelled;
         if (self.cache) |c| {
             if (try c.getTts(self.session.voice, self.session.language, "conversation", sentence)) |hit| {
                 self.turn_spoken += 1;
@@ -701,7 +728,7 @@ pub const Conversation = struct {
                 if (f(self.interrupt_ctx.?)) |text| {
                     self.interrupt_consumed = true;
                     self.interrupt_text_owned = try self.alloc.dupe(u8, text);
-                    self.cancel_requested = true;
+                    self.cancel_requested.store(true, .release);
                     return error.Cancelled;
                 }
             }
@@ -712,7 +739,7 @@ pub const Conversation = struct {
     /// chunker. Returns `error.Cancelled` when a barge-in fired.
     fn onBrainChunk(ctx: *anyopaque, chunk: []const u8) anyerror!void {
         const self: *Conversation = @ptrCast(@alignCast(ctx));
-        if (self.cancel_requested) return error.Cancelled;
+        if (self.isCancelled()) return error.Cancelled;
         try self.reply_buf.appendSlice(self.alloc, chunk);
         if (self.echo) |w| {
             try w.writeAll(chunk);
@@ -1128,9 +1155,11 @@ test "brain reply is not stalled by slow tts sentences" {
             ptr: *anyopaque,
             cb_alloc: std.mem.Allocator,
             prompt: []const u8,
+            cancel: ?*const std.atomic.Value(bool),
             chunk_ctx: *anyopaque,
             on_chunk: brain.ChunkFn,
         ) anyerror![]const u8 {
+            _ = cancel;
             const t: *Timing = @ptrCast(@alignCast(ptr));
             _ = prompt;
             try on_chunk(chunk_ctx, "First sentence here. ");
@@ -1166,6 +1195,70 @@ test "brain reply is not stalled by slow tts sentences" {
     try std.testing.expect(timing.brain_returned_ns < timing.tts_ends[1]);
 }
 
+test "cancel stops the tts worker from speaking further sentences" {
+    const alloc = std.testing.allocator;
+    const Timing = struct {
+        io: std.Io,
+        tts_count: usize = 0,
+    };
+    var timing = Timing{ .io = std.testing.io };
+    const nowNs = struct {
+        fn f(io: std.Io) i64 {
+            const ts = std.Io.Clock.Timestamp.now(io, .awake);
+            return @intCast(ts.raw.nanoseconds);
+        }
+    }.f;
+    // Slow TTS delivery: 200 ms of work per sentence.
+    const SlowTts = struct {
+        fn deliver(ctx: *anyopaque, sentence: []const u8, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+            _ = sentence;
+            _ = samples;
+            _ = sample_rate;
+            _ = channels;
+            const t: *Timing = @ptrCast(@alignCast(ctx));
+            const start = nowNs(t.io);
+            while (nowNs(t.io) - start < 200 * std.time.ns_per_ms) {
+                std.atomic.spinLoopHint();
+            }
+            t.tts_count += 1;
+        }
+    };
+    var smart_cache = cache.SmartCache.init(alloc, std.testing.io, 1 << 20);
+    defer smart_cache.deinit();
+    const samples = [_]f32{ 0.1, 0.2, 0.3 };
+    try smart_cache.putTts("v1", "en", "conversation", "Hey!", &samples, 24000, 1);
+    try smart_cache.putTts("v1", "en", "conversation", "Good to hear you.", &samples, 24000, 1);
+    try smart_cache.putTts("v1", "en", "conversation", "What's going on?", &samples, 24000, 1);
+
+    var mock = brain.MockBrain{};
+    var conv = try Conversation.init(alloc, std.testing.io, mock.asBrain(), "v1", "en");
+    defer conv.deinit();
+    conv.cache = &smart_cache;
+    conv.on_tts_audio = SlowTts.deliver;
+    conv.tts_audio_ctx = &timing;
+    // A second thread cancels the turn 50 ms in — while the first
+    // sentence is still speaking (200 ms each). The atomic flag is
+    // the only shared state, so this is race-free.
+    const Canceller = struct {
+        fn run(c: *Conversation) void {
+            std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
+            c.cancel_requested.store(true, .release);
+        }
+    };
+    const canceller = try std.Thread.spawn(.{}, Canceller.run, .{&conv});
+    var result = try conv.processText("hello");
+    defer result.deinit(alloc);
+    canceller.join();
+    // The brain finished before the cancel (its reply is intact),
+    // but the TTS worker stopped after the in-flight sentence.
+    try std.testing.expectEqualStrings("Hey! Good to hear you. What's going on?", result.reply);
+    try std.testing.expect(result.brain == .ran);
+    try std.testing.expect(!result.barged_in);
+    try std.testing.expectEqual(@as(usize, 1), timing.tts_count);
+    try std.testing.expectEqual(@as(u32, 1), result.sentences_spoken);
+    try std.testing.expectEqual(@as(u32, 2), result.sentences_skipped);
+}
+
 test "barge-in cancels the reply and answers the interruption" {
     const alloc = std.testing.allocator;
     // A brain with a long multi-sentence reply.
@@ -1174,9 +1267,11 @@ test "barge-in cancels the reply and answers the interruption" {
             ptr: *anyopaque,
             cb_alloc: std.mem.Allocator,
             prompt: []const u8,
+            cancel: ?*const std.atomic.Value(bool),
             chunk_ctx: *anyopaque,
             on_chunk: brain.ChunkFn,
         ) anyerror![]const u8 {
+            _ = cancel;
             _ = ptr;
             _ = prompt;
             const text = "First sentence here. Second sentence here. Third sentence here. Fourth sentence here.";
@@ -1287,7 +1382,8 @@ const CaptureBrain = struct {
     prompt_seen: ?[]const u8 = null,
     alloc: std.mem.Allocator,
 
-    fn callback(ctx: *anyopaque, cb_alloc: std.mem.Allocator, prompt: []const u8, chunk_ctx: *anyopaque, on_chunk: brain.ChunkFn) anyerror![]const u8 {
+    fn callback(ctx: *anyopaque, cb_alloc: std.mem.Allocator, prompt: []const u8, cancel: ?*const std.atomic.Value(bool), chunk_ctx: *anyopaque, on_chunk: brain.ChunkFn) anyerror![]const u8 {
+        _ = cancel;
         const self: *@This() = @ptrCast(@alignCast(ctx));
         if (self.prompt_seen) |p| cb_alloc.free(p);
         self.prompt_seen = try cb_alloc.dupe(u8, prompt);
