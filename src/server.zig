@@ -810,13 +810,33 @@ pub const Server = struct {
             self.asr_error = "no asr model in config";
             return error.AsrUnavailable;
         };
+        // Session creation is transient (Fix 8): a failed session
+        // must not poison the server — only the error string is
+        // recorded, not the sticky flag, so the next request
+        // retries session creation. A failed model LOAD (above)
+        // stays sticky: the file will not appear mid-run.
         const session = eng.createSession(model.name, .asr, .offline) catch |err| {
-            self.asr_failed = true;
             self.asr_error = @errorName(err);
-            return error.AsrUnavailable;
+            return err;
         };
         self.asr = session;
         return &self.asr.?;
+    }
+
+    /// Drop the cached ASR session so the next request recreates a
+    /// fresh one. The loaded model stays loaded — only the session
+    /// goes (Fix 8).
+    fn dropAsrSession(self: *Server) void {
+        if (self.asr) |*s| s.deinit(self.alloc);
+        self.asr = null;
+    }
+
+    /// Drop the cached TTS session (same as dropAsrSession). The
+    /// decoded reference clip is independent of the session and
+    /// stays cached.
+    fn dropTtsSession(self: *Server) void {
+        if (self.tts) |*s| s.deinit(self.alloc);
+        self.tts = null;
     }
 
     /// TTS twin of ensureAsr: the model, its session, and the decoded
@@ -843,10 +863,10 @@ pub const Server = struct {
             self.tts_error = "no tts model in config";
             return error.TtsUnavailable;
         };
+        // Session creation is transient (Fix 8): see ensureAsr.
         const session = eng.createSession(model.name, .tts, .offline) catch |err| {
-            self.tts_failed = true;
             self.tts_error = @errorName(err);
-            return error.TtsUnavailable;
+            return err;
         };
         self.tts = session;
         self.tts_ref_wav = runtime.loadReferenceWav(self.alloc, self.io, model.reference_wav);
@@ -885,8 +905,12 @@ pub const Server = struct {
             .channels = wav.channels,
             .language = lang,
         };
-        var resp = asr.run(self.io, alloc, request) catch |err|
+        var resp = asr.run(self.io, alloc, request) catch |err| {
+            // A failed run may leave the session in bad state: drop
+            // it so the next request recreates a fresh one (Fix 8).
+            self.dropAsrSession();
             return self.respondError(alloc, req, .internal, @errorName(err));
+        };
         defer resp.deinit();
         const text = resp.text() catch |err|
             return self.respondError(alloc, req, .internal, @errorName(err));
@@ -974,6 +998,11 @@ pub const Server = struct {
             .fits => {},
         }
         eng.loadModelsForTask(.tts) catch |err| {
+            // A failed model load is permanent (Fix 8): the file
+            // will not appear mid-run. The message still names the
+            // model, as before.
+            self.tts_failed = true;
+            self.tts_error = @errorName(err);
             const msg = try std.fmt.allocPrint(alloc, "cannot load tts model {s} ({t})", .{ tts_model.name, err });
             return self.respondError(alloc, req, .tts_unavailable, msg);
         };
@@ -994,6 +1023,9 @@ pub const Server = struct {
             .reference_text = tts_model.reference_text,
         };
         var resp = tts_session.run(self.io, alloc, request) catch |err| {
+            // A failed run may leave the session in bad state: drop
+            // it so the next request recreates a fresh one (Fix 8).
+            self.dropTtsSession();
             const msg = try std.fmt.allocPrint(alloc, "tts inference failed ({t})", .{err});
             return self.respondError(alloc, req, .tts_unavailable, msg);
         };
@@ -1416,6 +1448,94 @@ test "integration: tts with a missing model fails 503 twice, server stays health
         defer alloc.free(r.body);
         try std.testing.expectEqual(@as(u16, 200), r.status);
     }
+}
+
+test "integration: malformed wav is 400, then a valid asr request still works" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // Gate: needs the Moonshine model on disk.
+    const model_path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, model_path, .{}) catch return error.SkipZigTest;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // Malformed WAV -> 400, and the server must stay healthy.
+    {
+        const r = try testRequestRetry(alloc, io, port, "POST /v1/infer?task=asr HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\nContent-Length: 4\r\nConnection: close\r\n\r\nRIFF");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"code\":\"bad_request\"") != null);
+    }
+    // Valid WAV -> 200 with a transcript, on the same server.
+    {
+        const wav_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "assets/voices/demo-voice.wav", alloc, .limited(1 << 20));
+        defer alloc.free(wav_bytes);
+        const header = try std.fmt.allocPrint(alloc, "POST /v1/infer?task=asr HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{wav_bytes.len});
+        defer alloc.free(header);
+        const req = try alloc.alloc(u8, header.len + wav_bytes.len);
+        defer alloc.free(req);
+        @memcpy(req[0..header.len], header);
+        @memcpy(req[header.len..], wav_bytes);
+        const r = try testRequestRetry(alloc, io, port, req);
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "Sando") != null);
+    }
+    // Health still 200 afterwards.
+    {
+        const r = try testRequestRetry(alloc, io, port, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+    }
+}
+
+test "ensureAsr and ensureTts load failures are sticky" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/does-not-exist-stt.gguf"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    // Missing ASR model file: sticky — the second call fails at once.
+    try std.testing.expectError(error.AsrUnavailable, server.ensureAsr());
+    try std.testing.expect(server.asr_failed);
+    try std.testing.expectError(error.AsrUnavailable, server.ensureAsr());
+    // No TTS model in the config at all: sticky too.
+    try std.testing.expectError(error.TtsUnavailable, server.ensureTts());
+    try std.testing.expect(server.tts_failed);
+    try std.testing.expectError(error.TtsUnavailable, server.ensureTts());
 }
 
 test "sessions evict the oldest at the cap" {

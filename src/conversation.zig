@@ -29,6 +29,7 @@
 
 const std = @import("std");
 const audio = @import("audio.zig");
+const audiocpp = @import("audiocpp.zig");
 const brain = @import("brain.zig");
 const cache = @import("cache.zig");
 const lang = @import("language.zig");
@@ -513,9 +514,20 @@ pub const Conversation = struct {
             .reference_channels = if (ref_wav) |w| w.channels else 1,
             .reference_text = self.session.reference_text,
         };
-        var resp = try tts.run(self.io, self.alloc, req);
+        // A failed sentence must not kill the turn: count it as
+        // skipped and keep delivering the text reply and the other
+        // sentences (Fix 8). Only a real cancellation still aborts.
+        var resp = tts.run(self.io, self.alloc, req) catch |err| {
+            if (err == error.Cancelled) return err;
+            self.turn_skipped += 1;
+            return;
+        };
         defer resp.deinit();
-        const a = try resp.audio();
+        const a = resp.audio() catch |err| {
+            if (err == error.Cancelled) return err;
+            self.turn_skipped += 1;
+            return;
+        };
         if (self.cache) |c| {
             try c.putTts(self.session.voice, self.session.language, "conversation", sentence, a.samples, a.sample_rate, a.channels);
         }
@@ -1147,4 +1159,30 @@ test "reference clip loads once per conversation, not once per sentence" {
     conv2.loadRefWavOnce();
     try std.testing.expectEqual(@as(u32, 1), conv2.ref_wav_loads);
     try std.testing.expect(conv2.ref_wav == null);
+}
+
+test "a failing tts sentence does not abort the text turn" {
+    const alloc = std.testing.allocator;
+    // Gate: needs the live backend and the Moonshine model on disk.
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
+    var rt = try runtime.Runtime.init(alloc, std.testing.io);
+    defer rt.deinit();
+    try rt.loadModel("moonshine-small", path, null);
+    var asr_session = try rt.createSession("moonshine-small", .asr, .offline, null, 0, 1);
+    defer asr_session.deinit(alloc);
+    var mock = brain.MockBrain{};
+    var conv = try Conversation.init(alloc, std.testing.io, mock.asBrain(), "v1", "en");
+    defer conv.deinit();
+    // An ASR session wired as the TTS session: every sentence's
+    // synthesis fails (an ASR result carries no audio), so each
+    // sentence must be counted skipped — never abort the turn.
+    conv.tts = &asr_session;
+    var result = try conv.processText("hello");
+    defer result.deinit(alloc);
+    try std.testing.expect(result.brain == .ran);
+    try std.testing.expect(result.reply.len > 0);
+    try std.testing.expect(result.sentences_skipped > 0);
+    try std.testing.expectEqual(@as(u32, 0), result.sentences_spoken);
 }

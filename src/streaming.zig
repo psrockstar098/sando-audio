@@ -240,6 +240,22 @@ pub const LiveStream = struct {
         return self.pending.items.len / self.pending_channels;
     }
 
+    /// Best-effort stream recovery after a backend error: reset
+    /// the ASR stream and drop the pending batch so the next
+    /// utterance starts from a clean offset (Fix 8). The turn
+    /// itself still aborts with the error; recovery is for the
+    /// NEXT utterance.
+    fn recoverStream(self: *LiveStream) void {
+        self.asr.streamReset() catch {};
+        // A finished stream needs a fresh start to take audio
+        // again; reset alone leaves it closed (proven by the
+        // recovery test: the first re-armed push errored until
+        // streamStart was added here).
+        self.asr.streamStart(self.alloc, null) catch {};
+        self.pushed_samples = 0;
+        self.pending.clearRetainingCapacity();
+    }
+
     /// Feed VAD activity from drained events into the tracker, and
     /// barge in (stop TTS at once) when the user speaks over the
     /// engine. Shared by pushMic, pushMicInto, and flush.
@@ -292,7 +308,10 @@ pub const LiveStream = struct {
         while (self.pendingFrames() >= self.chunk_samples) {
             const take = self.chunk_samples * @as(usize, channels);
             const chunk = self.pending.items[0..take];
-            const events = try pump.push(self.alloc, chunk, sample_rate, channels, self.pushed_samples);
+            const events = pump.push(self.alloc, chunk, sample_rate, channels, self.pushed_samples) catch |err| {
+                self.recoverStream();
+                return err;
+            };
             self.pushed_samples += @intCast(self.chunk_samples);
             const remaining = self.pending.items.len - take;
             @memmove(self.pending.items[0..remaining], self.pending.items[take..]);
@@ -324,13 +343,16 @@ pub const LiveStream = struct {
         if (self.pending.items.len == 0) return;
         var pump = StreamPump{ .session = self.asr };
         const frames = self.pendingFrames();
-        const events = try pump.push(
+        const events = pump.push(
             self.alloc,
             self.pending.items,
             self.sample_rate,
             self.pending_channels,
             self.pushed_samples,
-        );
+        ) catch |err| {
+            self.recoverStream();
+            return err;
+        };
         self.pushed_samples += @intCast(frames);
         self.pending.clearRetainingCapacity();
         try out.appendSlice(self.alloc, events);
@@ -363,7 +385,10 @@ pub const LiveStream = struct {
         while (self.pendingFrames() >= self.chunk_samples) {
             const take = self.chunk_samples * @as(usize, channels);
             const chunk = self.pending.items[0..take];
-            const m = try pump.pushInto(alloc, out[n..], scratch, chunk, sample_rate, channels, self.pushed_samples);
+            const m = pump.pushInto(alloc, out[n..], scratch, chunk, sample_rate, channels, self.pushed_samples) catch |err| {
+                self.recoverStream();
+                return err;
+            };
             self.pushed_samples += @intCast(self.chunk_samples);
             const remaining = self.pending.items.len - take;
             @memmove(self.pending.items[0..remaining], self.pending.items[take..]);
@@ -396,7 +421,10 @@ pub const LiveStream = struct {
         if (self.pending.items.len == 0) return 0;
         var pump = StreamPump{ .session = self.asr };
         const frames = self.pendingFrames();
-        const n = try pump.pushInto(alloc, out, scratch, self.pending.items, self.sample_rate, self.pending_channels, self.pushed_samples);
+        const n = pump.pushInto(alloc, out, scratch, self.pending.items, self.sample_rate, self.pending_channels, self.pushed_samples) catch |err| {
+            self.recoverStream();
+            return err;
+        };
         self.pushed_samples += @intCast(frames);
         self.pending.clearRetainingCapacity();
         return n;
@@ -575,4 +603,63 @@ test "LiveStream batches 10 ms pushes to chunk_samples and flushes the remainder
     try std.testing.expectEqual(@as(i64, 1440), live.pushed_samples);
     for (out[0..n]) |*ev| ev.deinit(arena.allocator());
     arena.reset();
+}
+
+test "LiveStream.pushMic recovers the stream after a backend error" {
+    const alloc = std.testing.allocator;
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
+    var rt = try runtime.Runtime.init(alloc, std.testing.io);
+    defer rt.deinit();
+    try rt.loadModel("moonshine-small", path, null);
+    var session = try rt.createSession("moonshine-small", .asr, .streaming, null, 0, 1);
+    defer session.deinit(alloc);
+    try session.streamStart(alloc, null);
+
+    var live = LiveStream.init(alloc, &session, null, 24000);
+    defer live.deinit();
+    live.chunk_samples = 480;
+    var frame: [240]f32 = undefined; // one 10 ms frame
+    @memset(&frame, 0);
+
+    // Two frames complete a chunk and reach the backend; then
+    // finish the stream behind its back.
+    var evs = try live.pushMic(&frame, 24000, 1);
+    for (evs) |*ev| ev.deinit(alloc);
+    alloc.free(evs);
+    evs = try live.pushMic(&frame, 24000, 1);
+    for (evs) |*ev| ev.deinit(alloc);
+    alloc.free(evs);
+    try std.testing.expectEqual(@as(i64, 480), live.pushed_samples);
+    var resp = try session.streamFinish();
+    defer resp.deinit();
+
+    // The next chunk completes and hits the finished stream: the
+    // backend errors, and recovery resets the offset.
+    evs = try live.pushMic(&frame, 24000, 1);
+    for (evs) |*ev| ev.deinit(alloc);
+    alloc.free(evs);
+
+    // The next push completes the chunk and hits the finished
+    // stream: the backend errors, and recovery resets the offset.
+    // If this backend tolerates pushes after finish, the wiring
+    // cannot be proven this way — skip rather than assert a lie.
+    if (live.pushMic(&frame, 24000, 1)) |evs2| {
+        for (evs2) |*ev| ev.deinit(alloc);
+        alloc.free(evs2);
+        return error.SkipZigTest;
+    } else |_| {}
+    try std.testing.expectEqual(@as(i64, 0), live.pushed_samples);
+    try std.testing.expectEqual(@as(usize, 0), live.pending.items.len);
+
+    // And the recovered stream takes new audio again: a fresh
+    // chunk pushes cleanly from offset 0.
+    evs = try live.pushMic(&frame, 24000, 1);
+    for (evs) |*ev| ev.deinit(alloc);
+    alloc.free(evs);
+    evs = try live.pushMic(&frame, 24000, 1);
+    for (evs) |*ev| ev.deinit(alloc);
+    alloc.free(evs);
+    try std.testing.expectEqual(@as(i64, 480), live.pushed_samples);
 }
