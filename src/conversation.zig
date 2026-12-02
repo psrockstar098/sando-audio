@@ -381,6 +381,21 @@ pub const Conversation = struct {
     tts_audio_ctx: ?*anyopaque = null,
     stats: Stats = .{},
 
+    /// Bounded sentence queue for the TTS worker (Fix 1). Closed
+    /// sentences are enqueued by onSentence (the brain-stream
+    /// callback) and spoken by a worker thread, so a slow TTS run
+    /// never stalls Brain.reply / SseParser.feed. Cap: when full,
+    /// the producer waits (backpressure, not drops).
+    tts_queue_cap: usize = 16,
+    tts_queue: std.ArrayList([]const u8) = .empty,
+    tts_mu: std.Io.Mutex = .init,
+    tts_cond: std.Io.Condition = .init,
+    tts_worker: ?std.Thread = null,
+    tts_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// True while the worker is inside speakSentence (Fix 1):
+    /// drainTts waits for the queue to empty AND this to clear.
+    tts_busy: bool = false,
+
     // Per-turn working state.
     reply_buf: std.ArrayList(u8) = .empty,
     chunker: SentenceChunker,
@@ -410,12 +425,139 @@ pub const Conversation = struct {
     }
 
     pub fn deinit(self: *Conversation) void {
+        self.stopTtsWorker();
+        for (self.tts_queue.items) |s| self.alloc.free(s);
+        self.tts_queue.deinit(self.alloc);
         self.chunker.deinit();
         self.reply_buf.deinit(self.alloc);
         if (self.interrupt_text_owned) |t| self.alloc.free(t);
         if (self.ref_wav) |*w| w.deinit(self.alloc);
         self.session.deinit();
         self.* = undefined;
+    }
+
+    /// Start the TTS worker for a turn (Fix 1). No-op when one is
+    /// already running. A spawn failure leaves tts_worker null and
+    /// onSentence falls back to speaking synchronously (the old
+    /// behavior) instead of queueing into a queue nobody drains.
+    fn startTtsWorker(self: *Conversation) void {
+        if (self.tts_worker != null) return;
+        self.tts_stop.store(false, .release);
+        self.tts_worker = std.Thread.spawn(.{}, ttsWorkerLoop, .{self}) catch null;
+    }
+
+    /// Stop the TTS worker and wait for it to exit (Fix 1). The
+    /// worker drops any sentences still queued when it sees the
+    /// stop flag. No-op when no worker runs.
+    fn stopTtsWorker(self: *Conversation) void {
+        const w = self.tts_worker orelse return;
+        self.tts_worker = null;
+        self.tts_stop.store(true, .release);
+        self.tts_mu.lockUncancelable(self.io);
+        self.tts_cond.broadcast(self.io);
+        self.tts_mu.unlock(self.io);
+        w.join();
+    }
+
+    /// Wait until every queued sentence has been spoken and the
+    /// worker is idle (Fix 1). Called at turn end, before the
+    /// turn's counters are read — the worker is the only writer of
+    /// turn_spoken / turn_skipped / turn_tts_errors during a turn.
+    fn drainTts(self: *Conversation) void {
+        if (self.tts_worker == null) return;
+        self.tts_mu.lockUncancelable(self.io);
+        defer self.tts_mu.unlock(self.io);
+        while (self.tts_queue.items.len > 0 or self.tts_busy) {
+            self.tts_cond.wait(self.io, &self.tts_mu) catch return;
+        }
+    }
+
+    /// Drop the sentences still queued, counting them skipped
+    /// (Fix 1). Used when a turn is cancelled: the queued audio is
+    /// stale and must not speak after the interruption. The
+    /// sentence in flight (if any) finishes; it is counted by the
+    /// worker when it completes.
+    fn discardTtsQueue(self: *Conversation) void {
+        self.tts_mu.lockUncancelable(self.io);
+        defer self.tts_mu.unlock(self.io);
+        self.turn_skipped += @intCast(self.tts_queue.items.len);
+        for (self.tts_queue.items) |s| self.alloc.free(s);
+        self.tts_queue.clearRetainingCapacity();
+    }
+
+    /// Mark the worker idle and wake anyone waiting on the queue
+    /// state (drainTts, or a producer blocked on a full queue).
+    fn ttsSentenceDone(self: *Conversation) void {
+        self.tts_mu.lockUncancelable(self.io);
+        self.tts_busy = false;
+        self.tts_cond.broadcast(self.io);
+        self.tts_mu.unlock(self.io);
+    }
+
+    /// The TTS worker: dequeue sentences and speak them, one at a
+    /// time, until stop is set. Speaking happens outside the lock;
+    /// only the queue and the busy flag are guarded.
+    fn ttsWorkerLoop(self: *Conversation) void {
+        while (true) {
+            self.tts_mu.lockUncancelable(self.io);
+            while (self.tts_queue.items.len == 0 and !self.tts_stop.load(.acquire)) {
+                self.tts_cond.wait(self.io, &self.tts_mu) catch {
+                    self.tts_mu.unlock(self.io);
+                    return;
+                };
+            }
+            if (self.tts_stop.load(.acquire)) {
+                // Turn over: the rest of the queue is stale — count
+                // it skipped, drop it, exit.
+                self.turn_skipped += @intCast(self.tts_queue.items.len);
+                for (self.tts_queue.items) |s| self.alloc.free(s);
+                self.tts_queue.clearRetainingCapacity();
+                self.tts_mu.unlock(self.io);
+                return;
+            }
+            const sentence = self.tts_queue.orderedRemove(0);
+            self.tts_busy = true;
+            self.tts_cond.broadcast(self.io);
+            self.tts_mu.unlock(self.io);
+            self.speakSentence(sentence) catch |err| {
+                // Cancelled stops the queue (Fix 6 refines this
+                // with the atomic flag + streamReset). Any other
+                // error is already counted inside speakSentence
+                // (Fix 8), except an allocation failure — count it
+                // skipped rather than losing it silently.
+                if (err == error.Cancelled) {
+                    self.tts_stop.store(true, .release);
+                } else {
+                    self.turn_skipped += 1;
+                }
+            };
+            self.alloc.free(sentence);
+            self.ttsSentenceDone();
+        }
+    }
+
+    /// Enqueue one closed sentence for the TTS worker (Fix 1).
+    /// Blocks while the queue is full (bounded backpressure); the
+    /// worker broadcasts after every dequeue.
+    fn enqueueSentence(self: *Conversation, sentence: []const u8) !void {
+        const owned = try self.alloc.dupe(u8, sentence);
+        self.tts_mu.lockUncancelable(self.io);
+        defer self.tts_mu.unlock(self.io);
+        while (self.tts_queue.items.len >= self.tts_queue_cap and !self.tts_stop.load(.acquire)) {
+            self.tts_cond.wait(self.io, &self.tts_mu) catch {
+                self.alloc.free(owned);
+                return error.Cancelled;
+            };
+        }
+        if (self.tts_stop.load(.acquire)) {
+            self.alloc.free(owned);
+            return error.Cancelled;
+        }
+        self.tts_queue.append(self.alloc, owned) catch |err| {
+            self.alloc.free(owned);
+            return err;
+        };
+        self.tts_cond.signal(self.io);
     }
 
     /// Load the speaker reference clip once and keep the decoded
@@ -539,13 +681,20 @@ pub const Conversation = struct {
         self.turn_spoken += 1;
     }
 
-    /// One sentence closed while the brain streams: speak it, then
-    /// poll for an interruption. The poll runs only while the brain
-    /// is still streaming (never on the final flush), so an
-    /// interruption can only fire mid-reply.
+    /// One sentence closed while the brain streams: hand it to the
+    /// TTS worker (Fix 1), then poll for an interruption. The poll
+    /// runs only while the brain is still streaming (never on the
+    /// final flush), so an interruption can only fire mid-reply.
+    /// The brain stream never waits for TTS here — unless the
+    /// sentence queue is full (bounded backpressure) or the worker
+    /// failed to spawn (synchronous fallback).
     fn onSentence(ctx: *anyopaque, sentence: []const u8) anyerror!void {
         const self: *Conversation = @ptrCast(@alignCast(ctx));
-        try self.speakSentence(sentence);
+        if (self.tts_worker != null) {
+            try self.enqueueSentence(sentence);
+        } else {
+            try self.speakSentence(sentence);
+        }
         if (!self.streaming) return;
         if (self.interrupt_fn) |f| {
             if (!self.interrupt_consumed) {
@@ -664,6 +813,11 @@ pub const Conversation = struct {
         const prompt = try self.session.renderPrompt(self.alloc);
         defer self.alloc.free(prompt);
         self.resetTurnState();
+        // The TTS worker lives for the whole turn (Fix 1): both
+        // brain calls (reply + barge-in follow-up) enqueue into it,
+        // and it is joined before this returns.
+        self.startTtsWorker();
+        defer self.stopTtsWorker();
         const reply = self.runBrain(prompt) catch |err| {
             if (err != error.Cancelled) return err;
             // Interrupted mid-reply.
@@ -691,6 +845,9 @@ pub const Conversation = struct {
                 result.reply = follow;
                 result.brain = .ran;
             }
+            // The follow-up's sentences are queued too: drop what
+            // never spoke (counted skipped) before the stats are read.
+            self.discardTtsQueue();
             self.finishTurnStats(&result);
             self.stats.turns += 1;
             return result;
@@ -699,6 +856,9 @@ pub const Conversation = struct {
         self.alloc.free(result.reply);
         result.reply = reply;
         result.brain = .ran;
+        // Wait for the queued sentences to finish speaking before
+        // the turn's counters are read (Fix 1).
+        self.drainTts();
         self.finishTurnStats(&result);
         self.stats.turns += 1;
         return result;
@@ -920,6 +1080,90 @@ test "tts cache hit speaks without any session" {
     try std.testing.expectEqual(@as(u32, 3), result.sentences_from_cache);
     try std.testing.expectEqual(@as(u32, 0), result.sentences_skipped);
     try std.testing.expect(result.tts == .cached);
+}
+
+test "brain reply is not stalled by slow tts sentences" {
+    const alloc = std.testing.allocator;
+    // Timing shared between the brain callback (main thread) and
+    // the slow TTS delivery (TTS worker thread). The worker is
+    // joined before processText returns, so the test reads these
+    // after both threads are done — no lock needed.
+    const Timing = struct {
+        io: std.Io,
+        brain_returned_ns: i64 = 0,
+        tts_starts: [8]i64 = @splat(0),
+        tts_ends: [8]i64 = @splat(0),
+        tts_count: usize = 0,
+    };
+    var timing = Timing{ .io = std.testing.io };
+    const nowNs = struct {
+        fn f(io: std.Io) i64 {
+            const ts = std.Io.Clock.Timestamp.now(io, .awake);
+            return @intCast(ts.raw.nanoseconds);
+        }
+    }.f;
+    // Slow TTS delivery: 50 ms of work per sentence.
+    const SlowTts = struct {
+        fn deliver(ctx: *anyopaque, sentence: []const u8, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+            _ = sentence;
+            _ = samples;
+            _ = sample_rate;
+            _ = channels;
+            const t: *Timing = @ptrCast(@alignCast(ctx));
+            const i = t.tts_count;
+            t.tts_starts[i] = nowNs(t.io);
+            const start = nowNs(t.io);
+            while (nowNs(t.io) - start < 50 * std.time.ns_per_ms) {
+                std.atomic.spinLoopHint();
+            }
+            t.tts_ends[i] = nowNs(t.io);
+            t.tts_count += 1;
+        }
+    };
+    // A brain that streams three sentences at once, then returns.
+    // Each chunk ends with ". " so the chunker closes the sentence
+    // inside feed, while the brain is still streaming.
+    const TimingBrain = struct {
+        fn replyFn(
+            ptr: *anyopaque,
+            cb_alloc: std.mem.Allocator,
+            prompt: []const u8,
+            chunk_ctx: *anyopaque,
+            on_chunk: brain.ChunkFn,
+        ) anyerror![]const u8 {
+            const t: *Timing = @ptrCast(@alignCast(ptr));
+            _ = prompt;
+            try on_chunk(chunk_ctx, "First sentence here. ");
+            try on_chunk(chunk_ctx, "Second sentence here. ");
+            try on_chunk(chunk_ctx, "Third sentence here. ");
+            t.brain_returned_ns = nowNs(t.io);
+            return try cb_alloc.dupe(u8, "First sentence here. Second sentence here. Third sentence here.");
+        }
+    };
+    var smart_cache = cache.SmartCache.init(alloc, std.testing.io, 1 << 20);
+    defer smart_cache.deinit();
+    const samples = [_]f32{ 0.1, 0.2, 0.3 };
+    try smart_cache.putTts("v1", "en", "conversation", "First sentence here.", &samples, 24000, 1);
+    try smart_cache.putTts("v1", "en", "conversation", "Second sentence here.", &samples, 24000, 1);
+    try smart_cache.putTts("v1", "en", "conversation", "Third sentence here.", &samples, 24000, 1);
+
+    var agent = brain.AgentBrain{ .ctx = &timing, .callback = TimingBrain.replyFn };
+    var conv = try Conversation.init(alloc, std.testing.io, agent.asBrain(), "v1", "en");
+    defer conv.deinit();
+    conv.cache = &smart_cache;
+    conv.on_tts_audio = SlowTts.deliver;
+    conv.tts_audio_ctx = &timing;
+    var result = try conv.processText("hello");
+    defer result.deinit(alloc);
+    // All three sentences still spoke, from cache.
+    try std.testing.expectEqual(@as(usize, 3), timing.tts_count);
+    try std.testing.expectEqual(@as(u32, 3), result.sentences_spoken);
+    try std.testing.expectEqual(@as(u32, 3), result.sentences_from_cache);
+    // The brain finished streaming before the last sentence's TTS
+    // even started — with synchronous TTS in the brain callback,
+    // the brain would return only after all three deliveries.
+    try std.testing.expect(timing.brain_returned_ns < timing.tts_starts[2]);
+    try std.testing.expect(timing.brain_returned_ns < timing.tts_ends[1]);
 }
 
 test "barge-in cancels the reply and answers the interruption" {

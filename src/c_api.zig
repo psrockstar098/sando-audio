@@ -277,7 +277,7 @@ pub export fn sando_engine_infer_tts(
         setErrorFromErr(err);
         return -1;
     };
-    audio.writeWavFile(io, std.mem.span(wav_out_path), a.samples, a.sample_rate, a.channels, .pcm16) catch |err| {
+    audio.writeWavFile(alloc, io, std.mem.span(wav_out_path), a.samples, a.sample_rate, a.channels, .pcm16) catch |err| {
         setErrorFromErr(err);
         return -1;
     };

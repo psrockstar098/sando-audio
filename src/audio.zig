@@ -180,11 +180,13 @@ pub fn readWavFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !WavD
     return parseWav(alloc, bytes);
 }
 
-/// Write a WAV file to disk (relative to the working directory).
-pub fn writeWavFile(io: std.Io, path: []const u8, samples: []const f32, sample_rate: u32, channels: u8, format: WavFormat) !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const bytes = try writeWav(arena.allocator(), samples, sample_rate, channels, format);
+/// Write a WAV file to disk (relative to the working directory),
+/// using the caller's allocator (Fix 1: no page_allocator on the
+/// hot path — the caller's allocator is the thread-safe one in a
+/// worker thread).
+pub fn writeWavFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8, samples: []const f32, sample_rate: u32, channels: u8, format: WavFormat) !void {
+    const bytes = try writeWav(alloc, samples, sample_rate, channels, format);
+    defer alloc.free(bytes);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
 }
 

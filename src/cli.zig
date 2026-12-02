@@ -635,7 +635,12 @@ pub fn parseArgs(alloc: std.mem.Allocator, args: []const []const u8) ParseError!
 
 /// Entry point for main.zig. Returns the process exit code.
 pub fn run(init: std.process.Init) u8 {
-    const alloc = init.arena.allocator();
+    // The arena passed in by main is process-wide and not
+    // thread-safe, so the runtime takes the thread-safe shared
+    // allocator instead (Fix 1: workers + TTS threads allocate
+    // from it; the arena stays for the one-shot path in main).
+    _ = init.arena;
+    const alloc = std.heap.smp_allocator;
     const io = init.io;
 
     var argv: std.ArrayList([]const u8) = .empty;
@@ -963,7 +968,7 @@ fn cmdRun(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: RunOp
                 const lang = model.language orelse "en";
                 if (try smart_cache.getTts(voice, lang, "cli-run", text)) |hit| {
                     const path = opts.wav_out orelse "out.wav";
-                    try audio.writeWavFile(io, path, hit.samples, hit.sample_rate, hit.channels, .pcm16);
+                    try audio.writeWavFile(alloc, io, path, hit.samples, hit.sample_rate, hit.channels, .pcm16);
                     try out.print("cache hit: wrote {s} ({d} samples @ {d} Hz)\n", .{ path, hit.samples.len, hit.sample_rate });
                     try out.flush();
                     return 0;
@@ -1004,7 +1009,7 @@ fn cmdRun(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: RunOp
                 const lang = model.language orelse "en";
                 try smart_cache.putTts(voice, lang, "cli-run", text, a.samples, a.sample_rate, a.channels);
             }
-            return writeTtsOutput(io, out, &resp, opts.wav_out);
+            return writeTtsOutput(alloc, io, out, &resp, opts.wav_out);
         },
         .asr, .vad => {
             const wav_path = opts.wav_in orelse {
@@ -1400,7 +1405,7 @@ const TtsOutCtx = struct {
         std.Io.Dir.cwd().createDirPath(c.io, c.out_dir) catch {};
         const path = try std.fmt.allocPrint(c.alloc, "{s}/turn{d}-sent{d}.wav", .{ c.out_dir, c.turn, c.sentence });
         defer c.alloc.free(path);
-        try audio.writeWavFile(c.io, path, samples, sample_rate, channels, .pcm16);
+        try audio.writeWavFile(c.alloc, c.io, path, samples, sample_rate, channels, .pcm16);
         c.sentence += 1;
     }
 };
@@ -1960,10 +1965,10 @@ fn cmdVoices(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: Vo
     }
 }
 
-fn writeTtsOutput(io: std.Io, out: *std.Io.Writer, resp: *runtime.Response, wav_out: ?[]const u8) !u8 {
+fn writeTtsOutput(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, resp: *runtime.Response, wav_out: ?[]const u8) !u8 {
     const a = try resp.audio();
     const path = wav_out orelse "out.wav";
-    try audio.writeWavFile(io, path, a.samples, a.sample_rate, a.channels, .pcm16);
+    try audio.writeWavFile(alloc, io, path, a.samples, a.sample_rate, a.channels, .pcm16);
     try out.print("wrote {s} ({d} samples @ {d} Hz, {d:.1} ms)\n", .{ path, a.samples.len, a.sample_rate, resp.latencyMs() });
     try out.flush();
     return 0;
