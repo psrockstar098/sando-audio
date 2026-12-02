@@ -67,13 +67,23 @@ pub const ServerOptions = struct {
 
 /// One live conversation session: a heap-allocated MockBrain (the
 /// Conversation's brain vtable points at it, so it must outlive the
-/// Conversation) plus the Conversation itself. The Pulse client
+/// Conversation) plus the Conversation itself. When the server has
+/// an engine and the operator pointed at a real brain endpoint
+/// (see `config.BrainConfig.wantsHttp`), the session ALSO owns a
+/// heap-allocated HttpBrain, which becomes the Conversation's
+/// primary brain while the mock stays as its fallback — so a
+/// failed HTTP brain still completes the turn, honestly, with
+/// the brain leg `.unavailable` and a `brain_note`. The HTTP
+/// sender is stateless but its vtable borrows its address, so it
+/// lives on the entry too (never a stack local). The Pulse client
 /// also lives here: it borrows the entry's own sender and the
 /// engine config's Pulse URL, and the Conversation borrows the
 /// client — all three outlive the session because the entry is
 /// heap-allocated and stable until eviction or deletion.
 const SessionEntry = struct {
     mock: *brain.MockBrain,
+    http_brain: ?*brain.HttpBrain = null,
+    http_sender: brain.StdHttpSender = .{},
     conv: conversation.Conversation,
     created_ms: i64,
     pulse_sender: pulse.StdHttpSender,
@@ -87,6 +97,10 @@ const SessionEntry = struct {
 
     fn deinit(self: *SessionEntry, alloc: std.mem.Allocator) void {
         self.conv.deinit();
+        if (self.http_brain) |hb| {
+            hb.asBrain().deinit(alloc);
+            alloc.destroy(hb);
+        }
         alloc.destroy(self.mock);
         self.* = undefined;
     }
@@ -846,6 +860,31 @@ pub const Server = struct {
         if (self.eng) |*eng| {
             entry.pulse_client = pulse.PulseClient.init(eng.cfg.pulse.url, eng.cfg.pulse.enabled, entry.pulse_sender.asSender());
         }
+        // The brain for this session: the configured HTTP brain
+        // when the server has an engine and the operator pointed
+        // at a real endpoint — a key in the environment
+        // (SANDO_BRAIN_API_KEY, read here, at session creation)
+        // or a [brain] url that differs from the local-Ollama
+        // default (see config.BrainConfig.wantsHttp). The HTTP
+        // brain becomes the Conversation's primary brain and the
+        // mock stays as its fallback, so /ask and /v1/stream
+        // both get the same behaviour from the same code path.
+        // No engine, or neither signal: the mock, exactly as
+        // before. The HTTP brain borrows the engine config's
+        // url/model (the engine outlives every session: Server
+        // deinit destroys sessions before the engine) and the
+        // process environment's key.
+        if (self.eng) |*eng| {
+            const brain_key = oneapi.readBrainApiKey();
+            if (eng.cfg.brain.wantsHttp(brain_key)) {
+                const hb = try self.alloc.create(brain.HttpBrain);
+                errdefer self.alloc.destroy(hb);
+                hb.* = brain.HttpBrain.init(eng.cfg.brain.url, eng.cfg.brain.model, brain_key, eng.cfg.brain.temperature, eng.cfg.brain.max_tokens, entry.http_sender.asSender());
+                entry.http_brain = hb;
+                entry.conv.brain = hb.asBrain();
+                entry.conv.fallback_brain = mock.asBrain();
+            }
+        }
         entry.conv.pulse = &entry.pulse_client;
         // Feature 7: conversations share the server cache, so a
         // repeated sentence speaks from cache without a model.
@@ -1059,6 +1098,7 @@ pub const Server = struct {
         reply: []const u8,
         asr: []const u8,
         brain: []const u8,
+        brain_note: ?[]const u8 = null,
         tts: []const u8,
         barged_in: bool,
         partial_reply: ?[]const u8,
@@ -1153,6 +1193,7 @@ pub const Server = struct {
                 .reply = result.reply,
                 .asr = @tagName(result.asr),
                 .brain = @tagName(result.brain),
+                .brain_note = result.brain_note,
                 .tts = @tagName(result.tts),
                 .barged_in = result.barged_in,
                 .partial_reply = result.partial_reply,
@@ -1413,6 +1454,7 @@ pub const Server = struct {
             .reply = result.reply,
             .asr = @tagName(result.asr),
             .brain = @tagName(result.brain),
+            .brain_note = result.brain_note,
             .tts = @tagName(result.tts),
             .pulse = @tagName(result.pulse),
             .pulse_note = result.pulse_note,
@@ -3890,4 +3932,324 @@ test "integration: websocket duplex streams asr and answers a text turn" {
 
     // Clean close.
     try wsSendFrame(&writer.interface, 8, &.{});
+}
+
+// ---------------------------------------------------------------------------
+// Mock OpenAI-compatible brain endpoint (for the server brain tests).
+// ---------------------------------------------------------------------------
+
+/// libc setenv/unsetenv: Zig 0.17 exposes `getenv` only, so the
+/// tests declare the setters themselves (same libc the readers
+/// already use). setenv copies both strings, so the caller's
+/// buffers may be freed right after the call.
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// A mock OpenAI-compatible chat-completions endpoint: records
+/// the Authorization header and body of every request it sees and
+/// answers each one with the same SSE reply. Runs on its own
+/// thread on an ephemeral port; like brain.zig's loopback server
+/// it is never joined — process exit ends it.
+const MockBrainEndpoint = struct {
+    port: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    auth_buf: [512]u8 = undefined,
+    auth_len: usize = 0,
+    auth_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    body_buf: [16384]u8 = undefined,
+    body_len: usize = 0,
+    body_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The reply text, sent as one SSE content chunk.
+    reply_text: []const u8 = "Hello from the mock brain endpoint.",
+};
+
+fn mockBrainEndpointThread(state: *MockBrainEndpoint, io: std.Io) void {
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch return;
+    var listener = addr.listen(io, .{}) catch return;
+    defer listener.deinit(io);
+    state.port.store(listener.socket.address.getPort(), .release);
+    state.ready.store(true, .release);
+    while (true) {
+        var stream = listener.accept(io) catch return;
+        mockBrainEndpointServe(state, io, &stream) catch {};
+        stream.close(io);
+    }
+}
+
+fn mockBrainEndpointServe(state: *MockBrainEndpoint, io: std.Io, stream: *std.Io.net.Stream) !void {
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [8192]u8 = undefined;
+    var reader = stream.reader(io, &in_buf);
+    var writer = stream.writer(io, &out_buf);
+    var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+    var req = try http_server.receiveHead();
+    // Record the Authorization header (if any) before responding —
+    // the value is borrowed from the head buffer, so copy it.
+    var hit = req.iterateHeaders();
+    while (hit.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            const n = @min(h.value.len, state.auth_buf.len);
+            @memcpy(state.auth_buf[0..n], h.value[0..n]);
+            state.auth_len = n;
+            state.auth_seen.store(true, .release);
+        }
+    }
+    // Read the request body (Content-Length): the
+    // chat-completions JSON the brain built — model, messages,
+    // temperature, max_tokens. A fixed-buffer allocator is
+    // enough; the body is copied into the state buffer for the
+    // test to assert on.
+    var body_storage: [16384]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&body_storage);
+    if (req.head.content_length) |len| {
+        if (len > 0) {
+            var rbuf: [4096]u8 = undefined;
+            const body_reader = req.readerExpectContinue(&rbuf) catch null;
+            if (body_reader) |br| {
+                if (br.readAllocShort(fba.allocator(), 16384) catch null) |b| {
+                    const n = @min(b.len, state.body_buf.len);
+                    @memcpy(state.body_buf[0..n], b[0..n]);
+                    state.body_len = n;
+                    state.body_seen.store(true, .release);
+                }
+            }
+        }
+    }
+    _ = state.requests.fetchAdd(1, .release);
+    var sse_buf: [1024]u8 = undefined;
+    const sse = std.fmt.bufPrint(&sse_buf, "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n\ndata: [DONE]\n\n", .{state.reply_text}) catch return;
+    try req.respond(sse, .{ .status = .ok, .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }} });
+}
+
+/// Wait for a mock endpoint to be listening (bounded spin, like
+/// brain.zig's loopback test).
+fn waitMockEndpointReady(state: *MockBrainEndpoint) !void {
+    var waited: u32 = 0;
+    while (!state.ready.load(.acquire)) : (waited += 1) {
+        if (waited > 50_000_000) return error.TestFailed;
+    }
+}
+
+/// Wait until the mock endpoint has served `n` requests.
+fn waitMockEndpointRequests(state: *MockBrainEndpoint, n: u32) !void {
+    var waited: u32 = 0;
+    while (state.requests.load(.acquire) < n) : (waited += 1) {
+        if (waited > 50_000_000) return error.TestFailed;
+    }
+}
+
+/// Engine config text with a [brain] section. No models: the
+/// server's ask path needs none.
+fn brainTestConfig(alloc: std.mem.Allocator, url: []const u8, model: []const u8, temperature: f32, max_tokens: ?u32) ![]u8 {
+    if (max_tokens) |mt| {
+        return std.fmt.allocPrint(alloc,
+            \\[runtime]
+            \\mode = "realtime"
+            \\sample_rate = 24000
+            \\channels = 1
+            \\[hardware]
+            \\backend = "auto"
+            \\[brain]
+            \\url = "{s}"
+            \\model = "{s}"
+            \\temperature = {d}
+            \\max_tokens = {d}
+            \\
+        , .{ url, model, temperature, mt });
+    }
+    return std.fmt.allocPrint(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[brain]
+        \\url = "{s}"
+        \\model = "{s}"
+        \\temperature = {d}
+        \\
+    , .{ url, model, temperature });
+}
+
+/// Start a server (on an ephemeral port) from a config text, in
+/// `server_out`. The server owns the engine. Caller defers, in
+/// this order: `defer server.deinit(); defer thread.join(); defer
+/// server.shutdown();` (LIFO runs shutdown, join, deinit).
+fn initBrainTestServer(alloc: std.mem.Allocator, io: std.Io, config_text: []const u8, server_out: *Server) !std.Thread {
+    const cfg = try config.parse(alloc, config_text);
+    var eng = try engine.Engine.init(alloc, io, cfg);
+    errdefer eng.deinit();
+    server_out.* = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    errdefer server_out.deinit();
+    return std.Thread.spawn(.{}, runServerThread, .{server_out});
+}
+
+/// Create a conversation on the test server and ask it "hello".
+/// Returns the ask response body (owned by the caller).
+fn askHelloOnServer(alloc: std.mem.Allocator, io: std.Io, port: u16) ![]u8 {
+    const c = try testRequestRetry(alloc, io, port, "POST /v1/conversation HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"language\":\"en\"}");
+    defer alloc.free(c.body);
+    try std.testing.expectEqual(@as(u16, 201), c.status);
+    const id_start = std.mem.indexOf(u8, c.body, "\"id\":\"").? + 6;
+    const id_end = std.mem.indexOfScalarPos(u8, c.body, id_start, '"').?;
+    const conv_id = c.body[id_start..id_end];
+    const payload = "{\"text\":\"hello\"}";
+    const req = try std.fmt.allocPrint(alloc, "POST /v1/conversation/{s}/ask HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ conv_id, payload.len, payload });
+    defer alloc.free(req);
+    const r = try testRequestRetry(alloc, io, port, req);
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    return alloc.dupe(u8, r.body);
+}
+
+/// A loopback port nothing is listening on (bound, read, closed).
+fn closedLoopbackPort(io: std.Io) !u16 {
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    const port = listener.socket.address.getPort();
+    listener.deinit(io);
+    return port;
+}
+
+test "integration: server ask uses the configured http brain" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    _ = unsetenv("SANDO_BRAIN_API_KEY");
+    _ = setenv("SANDO_BRAIN_API_KEY", "verify-key-abc", 1);
+    defer _ = unsetenv("SANDO_BRAIN_API_KEY");
+
+    var endpoint = MockBrainEndpoint{};
+    const mock_thread = try std.Thread.spawn(.{}, mockBrainEndpointThread, .{&endpoint, io});
+    _ = mock_thread; // Never joined: process exit ends it.
+    try waitMockEndpointReady(&endpoint);
+    const brain_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1/chat/completions", .{endpoint.port.load(.acquire)});
+    defer alloc.free(brain_url);
+    const config_text = try brainTestConfig(alloc, brain_url, "verify-model", 1.3, 42);
+    defer alloc.free(config_text);
+
+    var server: Server = undefined;
+    const thread = try initBrainTestServer(alloc, io, config_text, &server);
+    defer server.deinit();
+    defer thread.join();
+    defer server.shutdown();
+    const port = server.boundPort();
+
+    const ask_body = try askHelloOnServer(alloc, io, port);
+    defer alloc.free(ask_body);
+    // The reply came from the mock endpoint, not the canned mock
+    // brain — and the ask says the configured brain ran.
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "Hello from the mock brain endpoint.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "Good to hear you") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "\"brain\":\"ran\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "\"brain_note\":null") != null);
+    // The endpoint saw the request, with the key, the system
+    // message, the sampling settings, and the model.
+    try waitMockEndpointRequests(&endpoint, 1);
+    try std.testing.expectEqual(@as(u32, 1), endpoint.requests.load(.acquire));
+    try std.testing.expect(endpoint.auth_seen.load(.acquire));
+    try std.testing.expectEqualStrings("Bearer verify-key-abc", endpoint.auth_buf[0..endpoint.auth_len]);
+    try std.testing.expect(endpoint.body_seen.load(.acquire));
+    const seen_body = endpoint.body_buf[0..endpoint.body_len];
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"model\":\"verify-model\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"role\":\"system\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"role\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"temperature\":1.3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"max_tokens\":42") != null);
+    // The system message comes before the user message.
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"role\":\"system\"").? < std.mem.indexOf(u8, seen_body, "\"role\":\"user\"").?);
+}
+
+test "integration: server ask uses the http brain for a non-default url without a key" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    _ = unsetenv("SANDO_BRAIN_API_KEY");
+    defer _ = unsetenv("SANDO_BRAIN_API_KEY");
+
+    var endpoint = MockBrainEndpoint{};
+    const mock_thread = try std.Thread.spawn(.{}, mockBrainEndpointThread, .{&endpoint, io});
+    _ = mock_thread; // Never joined: process exit ends it.
+    try waitMockEndpointReady(&endpoint);
+    const brain_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1/chat/completions", .{endpoint.port.load(.acquire)});
+    defer alloc.free(brain_url);
+    const config_text = try brainTestConfig(alloc, brain_url, "verify-model", 1.3, 42);
+    defer alloc.free(config_text);
+
+    var server: Server = undefined;
+    const thread = try initBrainTestServer(alloc, io, config_text, &server);
+    defer server.deinit();
+    defer thread.join();
+    defer server.shutdown();
+    const port = server.boundPort();
+
+    const ask_body = try askHelloOnServer(alloc, io, port);
+    defer alloc.free(ask_body);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "Hello from the mock brain endpoint.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "\"brain\":\"ran\"") != null);
+    // A non-default URL alone selects HTTP — and with no key set,
+    // no Authorization header reaches the endpoint.
+    try waitMockEndpointRequests(&endpoint, 1);
+    try std.testing.expect(!endpoint.auth_seen.load(.acquire));
+}
+
+test "integration: server ask falls back to the mock brain when the http brain is down" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    _ = unsetenv("SANDO_BRAIN_API_KEY");
+    _ = setenv("SANDO_BRAIN_API_KEY", "verify-key-abc", 1);
+    defer _ = unsetenv("SANDO_BRAIN_API_KEY");
+
+    const dead_port = try closedLoopbackPort(io);
+    const brain_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1/chat/completions", .{dead_port});
+    defer alloc.free(brain_url);
+    const config_text = try brainTestConfig(alloc, brain_url, "verify-model", 1.3, 42);
+    defer alloc.free(config_text);
+
+    var server: Server = undefined;
+    const thread = try initBrainTestServer(alloc, io, config_text, &server);
+    defer server.deinit();
+    defer thread.join();
+    defer server.shutdown();
+    const port = server.boundPort();
+
+    const ask_body = try askHelloOnServer(alloc, io, port);
+    defer alloc.free(ask_body);
+    // Still 200, still answered — from the mock — and the response
+    // says so plainly instead of claiming the real brain answered.
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "Good to hear you") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "\"brain\":\"unavailable\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "\"brain_note\":\"brain failed (") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "local mock brain") != null);
+}
+
+test "integration: server ask uses the mock brain with default brain config" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    _ = unsetenv("SANDO_BRAIN_API_KEY");
+    defer _ = unsetenv("SANDO_BRAIN_API_KEY");
+
+    // No [brain] section at all: defaults, no key — the mock
+    // brain, exactly as before.
+    const config_text =
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\
+    ;
+    var server: Server = undefined;
+    const thread = try initBrainTestServer(alloc, io, config_text, &server);
+    defer server.deinit();
+    defer thread.join();
+    defer server.shutdown();
+    const port = server.boundPort();
+
+    const ask_body = try askHelloOnServer(alloc, io, port);
+    defer alloc.free(ask_body);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "Good to hear you") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "\"brain\":\"ran\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ask_body, "\"brain_note\":null") != null);
 }
