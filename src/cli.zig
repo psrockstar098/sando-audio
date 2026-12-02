@@ -147,6 +147,10 @@ pub const ServeOpts = struct {
     port: u16 = server.default_port,
     max_sessions: usize = server.default_max_sessions,
     data_dir: ?[]const u8 = null,
+    /// Skip the startup model warm-up (Feature 7): the server
+    /// starts immediately and the first ASR request pays the cold
+    /// load instead.
+    no_warmup: bool = false,
 };
 
 /// Which brain answers a `converse` turn. `mock` is the scripted
@@ -359,6 +363,8 @@ pub fn parseArgs(alloc: std.mem.Allocator, args: []const []const u8) ParseError!
             } else if (i + 1 < args.len and std.mem.eql(u8, a, "--data-dir")) {
                 opts.data_dir = args[i + 1];
                 i += 1;
+            } else if (std.mem.eql(u8, a, "--no-warmup")) {
+                opts.no_warmup = true;
             } else return error.Usage;
         }
         return .{ .serve = opts };
@@ -955,6 +961,14 @@ fn cmdServe(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: Ser
         return 1;
     };
     defer srv.deinit();
+    // Feature 7: warm the models before the first request, unless
+    // --no-warmup was given. Warmup never fails startup: a leg
+    // that cannot warm reports why and is skipped.
+    if (!opts.no_warmup) {
+        const warmed = srv.warmup();
+        try out.print("warmup: asr {s}\n", .{warmed.asr_note});
+        try out.print("warmup: tts {s}\n", .{warmed.tts_note});
+    }
     try out.print("sando-audio {s} listening on http://{s}:{d} (OneAPI, {d} max sessions)\n", .{
         root.version, opts.host, srv.boundPort(), opts.max_sessions,
     });
@@ -2561,6 +2575,17 @@ fn cmdBench(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: Ben
     try bench.printResult(out, &inf_result);
     try out.flush();
     return 0;
+}
+
+test "parseArgs accepts serve --no-warmup" {
+    const alloc = std.testing.allocator;
+    const plain = try parseArgs(alloc, &.{"serve"});
+    try std.testing.expect(!plain.serve.no_warmup);
+    const skipped = try parseArgs(alloc, &.{ "serve", "--no-warmup" });
+    try std.testing.expect(skipped.serve.no_warmup);
+    const with_port = try parseArgs(alloc, &.{ "serve", "--port", "8899", "--no-warmup" });
+    try std.testing.expect(with_port.serve.no_warmup);
+    try std.testing.expectEqual(@as(u16, 8899), with_port.serve.port);
 }
 
 test "parseArgs accepts the main commands" {

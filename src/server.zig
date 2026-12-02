@@ -40,6 +40,7 @@ const pronunciation = @import("pronunciation.zig");
 const adaptive_ear = @import("adaptive_ear.zig");
 const vad = @import("vad.zig");
 const memory = @import("memory.zig");
+const cache = @import("cache.zig");
 
 pub const default_port: u16 = 8080;
 pub const default_max_sessions: usize = 32;
@@ -178,6 +179,12 @@ pub const Server = struct {
     /// Full TTS loads performed (model + session + reference clip).
     /// A second request reuses them, so this stays 1.
     tts_loads: u64 = 0,
+    /// Shared inference cache (Feature 7): 64 MiB of recent ASR
+    /// transcripts and TTS audio, consulted by /v1/infer before
+    /// any model load and shared with conversations (each entry's
+    /// conv.cache borrows this — it outlives every session, so it
+    /// is freed only after the session loop in deinit).
+    cache: cache.SmartCache,
     listener_open: bool = true,
     stop: std.atomic.Value(bool) = .init(false),
 
@@ -204,6 +211,7 @@ pub const Server = struct {
             .sessions = std.StringHashMap(*SessionEntry).init(alloc),
             .session_order = std.ArrayList([]const u8).empty,
             .queue = queue,
+            .cache = cache.SmartCache.init(alloc, io, 64 * 1024 * 1024),
         };
     }
 
@@ -220,6 +228,9 @@ pub const Server = struct {
         }
         self.sessions.deinit();
         self.session_order.deinit(self.alloc);
+        // Sessions borrow the cache (Feature 7), so it is freed
+        // only after every session is destroyed.
+        self.cache.deinit();
         // Workers have joined by now (run() joins before it
         // returns); the queue holds only unhandled connections.
         // close() first so no waiter is left behind (deinit on a
@@ -810,6 +821,9 @@ pub const Server = struct {
             entry.pulse_client = pulse.PulseClient.init(eng.cfg.pulse.url, eng.cfg.pulse.enabled, entry.pulse_sender.asSender());
         }
         entry.conv.pulse = &entry.pulse_client;
+        // Feature 7: conversations share the server cache, so a
+        // repeated sentence speaks from cache without a model.
+        entry.conv.cache = &self.cache;
         const id = entry.conv.session.id;
         self.sessions_mu.lockUncancelable(self.io);
         try self.sessions.put(id, entry);
@@ -1099,6 +1113,118 @@ pub const Server = struct {
         return &self.tts.?;
     }
 
+    /// What `warmup` did (Feature 7). Notes are static strings:
+    /// "ok", "skipped: <reason>", or "failed: <reason>". Warmup
+    /// never fails startup — a leg that cannot warm reports it
+    /// here and the server still serves (that leg answers 503 per
+    /// request, as before).
+    pub const WarmupResult = struct {
+        asr_warmed: bool,
+        asr_note: []const u8,
+        tts_warmed: bool,
+        tts_note: []const u8,
+    };
+
+    /// One warmup leg: whether it warmed, and the note for the log.
+    const WarmupLeg = struct {
+        warmed: bool,
+        note: []const u8,
+    };
+
+    /// Model warm-up (Feature 7): page the weights in before the
+    /// first request, so the first ASR call costs ~1 s instead of
+    /// ~6 s cold. ASR: load the model, create the session, run
+    /// 100 ms of silence through it. TTS: only when the model fits
+    /// this machine (FitCheck); then load it and run a one-word
+    /// synthesis. The legs are independent — a failed ASR leg never
+    /// skips the TTS leg. Called once at startup, before workers
+    /// spawn; the locks are taken for protocol consistency.
+    pub fn warmup(self: *Server) WarmupResult {
+        if (self.eng == null) return .{
+            .asr_warmed = false,
+            .asr_note = "skipped: no engine configured",
+            .tts_warmed = false,
+            .tts_note = "skipped: no engine configured",
+        };
+        const asr = self.warmupAsr();
+        const tts = self.warmupTts();
+        return .{
+            .asr_warmed = asr.warmed,
+            .asr_note = asr.note,
+            .tts_warmed = tts.warmed,
+            .tts_note = tts.note,
+        };
+    }
+
+    fn warmupAsr(self: *Server) WarmupLeg {
+        if (self.eng == null)
+            return .{ .warmed = false, .note = "skipped: no engine configured" };
+        self.asr_mu.lockUncancelable(self.io);
+        defer self.asr_mu.unlock(self.io);
+        const asr = self.ensureAsrLocked() catch {
+            return .{ .warmed = false, .note = "failed: asr model or session unavailable" };
+        };
+        // 100 ms of silence at 24 kHz: enough to run the graph once
+        // (proven: offline ASR accepts it and returns, see the
+        // warmup test), cheap enough to be startup noise.
+        const silence = std.mem.zeroes([2400]f32);
+        const request = runtime.Request{
+            .task = .asr,
+            .mode = .offline,
+            .audio = &silence,
+            .sample_rate = 24000,
+            .channels = 1,
+            .language = "en",
+        };
+        var resp = asr.run(self.io, self.alloc, request) catch |err| {
+            // A failed warmup run may leave the session in a bad
+            // state: drop it so the first request recreates a
+            // fresh one (Fix 8).
+            self.dropAsrSessionLocked();
+            self.asr_error = @errorName(err);
+            return .{ .warmed = false, .note = "failed: asr warmup run failed" };
+        };
+        defer resp.deinit();
+        return .{ .warmed = true, .note = "ok" };
+    }
+
+    fn warmupTts(self: *Server) WarmupLeg {
+        if (self.eng == null)
+            return .{ .warmed = false, .note = "skipped: no engine configured" };
+        const eng = &self.eng.?;
+        const tts_model = pickModel(&eng.cfg, null, .tts) orelse
+            return .{ .warmed = false, .note = "skipped: no tts model configured" };
+        const size = models.fileSize(self.io, tts_model.file) catch 0;
+        switch (oneapi.FitCheck.check(self.alloc, self.io, size)) {
+            .too_big => return .{ .warmed = false, .note = "skipped: tts model does not fit in free memory" },
+            .unknown, .fits => {},
+        }
+        self.tts_mu.lockUncancelable(self.io);
+        defer self.tts_mu.unlock(self.io);
+        const tts_session = self.ensureTtsLocked() catch {
+            return .{ .warmed = false, .note = "failed: tts model or session unavailable" };
+        };
+        const ref_wav = self.tts_ref_wav;
+        const request = runtime.Request{
+            .task = .tts,
+            .mode = .offline,
+            .text = "hello",
+            .language = "en",
+            .voice = tts_model.voice,
+            .reference_audio = if (ref_wav) |w| w.samples else null,
+            .reference_rate = if (ref_wav) |w| w.sample_rate else 24000,
+            .reference_channels = if (ref_wav) |w| w.channels else 1,
+            .reference_text = tts_model.reference_text,
+        };
+        var resp = tts_session.run(self.io, self.alloc, request) catch |err| {
+            self.dropTtsSessionLocked();
+            self.tts_error = @errorName(err);
+            return .{ .warmed = false, .note = "failed: tts warmup run failed" };
+        };
+        defer resp.deinit();
+        return .{ .warmed = true, .note = "ok" };
+    }
+
     fn handleInfer(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, raw_target: []const u8) !void {
         const task = queryValue(raw_target, "task") orelse "asr";
         if (std.mem.eql(u8, task, "vad")) return self.handleInferVad(alloc, req);
@@ -1118,6 +1244,25 @@ pub const Server = struct {
         defer wav.deinit(alloc);
         const lang = queryValue(raw_target, "language") orelse "en";
         const started_ms = models.nowMs(self.io);
+        // Feature 7: serve a cached transcript without loading the
+        // model or running inference. The borrowed text is duped
+        // immediately — another worker's put may invalidate it.
+        if (self.cache.getAsr(lang, wav.samples) catch null) |cached| {
+            const text = try alloc.dupe(u8, cached);
+            const latency_ms: f64 = @floatFromInt(models.nowMs(self.io) - started_ms);
+            var model_name: []const u8 = "asr";
+            if (self.eng) |*e| {
+                if (pickAsrModel(&e.cfg)) |m| model_name = m.name;
+            }
+            return self.json(alloc, req, .ok, .{
+                .task = "asr",
+                .model = model_name,
+                .text = text,
+                .language = lang,
+                .latency_ms = latency_ms,
+                .cached = true,
+            });
+        }
         // asr_mu is held across ensure + run (Fix 2): the session
         // is not thread-safe, and a failed run must not drop it
         // under another worker's run. The lock is released before
@@ -1154,6 +1299,10 @@ pub const Server = struct {
         defer resp.deinit();
         const text = resp.text() catch |err|
             return self.respondError(alloc, req, .internal, @errorName(err));
+        // Feature 7: cache the transcript for the next identical
+        // request. Best-effort: a cache failure never fails the
+        // response (the cache dupes the text, so resp may free).
+        self.cache.putAsr(lang, wav.samples, text.text) catch {};
         const latency_ms: f64 = @floatFromInt(models.nowMs(self.io) - started_ms);
         self.metrics.recordAsrLatency(latency_ms);
         return self.json(alloc, req, .ok, .{
@@ -1162,6 +1311,7 @@ pub const Server = struct {
             .text = text.text,
             .language = text.language,
             .latency_ms = latency_ms,
+            .cached = false,
         });
     }
 
@@ -1226,6 +1376,24 @@ pub const Server = struct {
         const lang = queryValue(raw_target, "language") orelse "en";
         const tts_model = pickModel(&eng.cfg, null, .tts) orelse
             return self.respondError(alloc, req, .tts_unavailable, "no tts model configured");
+        // Cache key voice: the model's voice, or the same "v1"
+        // default the conversation path uses.
+        const voice = tts_model.voice orelse "v1";
+        // Feature 7: serve cached audio without loading the model.
+        // The borrowed samples are duped immediately — another
+        // worker's put may invalidate them. This check runs before
+        // the FitCheck on purpose: a cache hit answers even on a
+        // machine too small to load the model.
+        if (self.cache.getTts(voice, lang, "infer", speak) catch null) |hit| {
+            const samples = try alloc.dupe(f32, hit.samples);
+            const wav_bytes = try audio.writeWav(alloc, samples, hit.sample_rate, hit.channels, .pcm16);
+            try req.respond(wav_bytes, .{
+                .status = .ok,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "content-type", .value = "audio/wav" }},
+            });
+            return;
+        }
         const size = models.fileSize(self.io, tts_model.file) catch 0;
         switch (oneapi.FitCheck.check(alloc, self.io, size)) {
             .too_big => |free| {
@@ -1283,6 +1451,10 @@ pub const Server = struct {
             const msg = try std.fmt.allocPrint(alloc, "tts produced no audio ({t})", .{err});
             return self.respondError(alloc, req, .tts_unavailable, msg);
         };
+        // Feature 7: cache the audio for the next identical
+        // request. Best-effort: a cache failure never fails the
+        // response.
+        self.cache.putTts(voice, lang, "infer", speak, a.samples, a.sample_rate, a.channels) catch {};
         const wav_bytes = try audio.writeWav(alloc, a.samples, a.sample_rate, a.channels, .pcm16);
         try req.respond(wav_bytes, .{
             .status = .ok,
@@ -1812,6 +1984,153 @@ test "integration: tts with a missing model fails 503 twice, server stays health
         defer alloc.free(r.body);
         try std.testing.expectEqual(@as(u16, 200), r.status);
     }
+}
+
+test "integration: cached asr text is returned without loading the model" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // Gate: needs the Moonshine model file on disk for the config,
+    // but the model must NEVER load — the cache serves the request.
+    const model_path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, model_path, .{}) catch return error.SkipZigTest;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // Pre-populate the server cache with the demo WAV's transcript.
+    const wav_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "assets/voices/demo-voice.wav", alloc, .limited(1 << 20));
+    defer alloc.free(wav_bytes);
+    var wav = try audio.parseWav(alloc, wav_bytes);
+    defer wav.deinit(alloc);
+    try server.cache.putAsr("en", wav.samples, "cached transcript");
+
+    const header = try std.fmt.allocPrint(alloc, "POST /v1/infer?task=asr HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{wav_bytes.len});
+    defer alloc.free(header);
+    const req = try alloc.alloc(u8, header.len + wav_bytes.len);
+    defer alloc.free(req);
+    @memcpy(req[0..header.len], header);
+    @memcpy(req[header.len..], wav_bytes);
+    const r = try testRequestRetry(alloc, io, port, req);
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "cached transcript") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"cached\":true") != null);
+    // No model load and no session: the cache served the request.
+    try std.testing.expect(server.asr == null);
+    try std.testing.expectEqual(@as(u64, 0), server.eng.?.rt.loads);
+}
+
+test "integration: cached tts audio is returned without loading the model" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "qwen3-tts-0.6b"
+        \\kind = "tts"
+        \\file = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf"
+        \\voice = "liberian-voice-01"
+        \\reference_wav = "assets/voices/demo-voice.wav"
+        \\reference_text = "Hello, this is Sando, your Liberian voice. I can hear you, and I can speak."
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // Pre-populate the server cache: 240 samples of a flat 0.5 tone.
+    var cached_samples: [240]f32 = undefined;
+    @memset(&cached_samples, 0.5);
+    try server.cache.putTts("liberian-voice-01", "en", "infer", "hello", &cached_samples, 24000, 1);
+
+    const body = "{\"text\":\"hello\"}";
+    const req = try std.fmt.allocPrint(alloc, "POST /v1/infer?task=tts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer alloc.free(req);
+    const r = try testRequestRetry(alloc, io, port, req);
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.eql(u8, r.body[0..4], "RIFF"));
+    var out_wav = try audio.parseWav(alloc, r.body);
+    defer out_wav.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 240), out_wav.samples.len);
+    try std.testing.expectEqual(@as(u32, 24000), out_wav.sample_rate);
+    // PCM16 quantizes 0.5 to 16384/32768, so compare loosely.
+    try std.testing.expect(@abs(out_wav.samples[0] - 0.5) < 0.001);
+    // No model load and no session: the cache served the request.
+    try std.testing.expect(server.tts == null);
+    try std.testing.expectEqual(@as(u64, 0), server.eng.?.rt.loads);
+}
+
+test "integration: warmup loads the asr model and skips tts that does not fit" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // Gate: needs the Moonshine model on disk (the warmup loads it).
+    const model_path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, model_path, .{}) catch return error.SkipZigTest;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\streaming = true
+        \\language = "en"
+        \\[[models]]
+        \\name = "qwen3-tts-0.6b"
+        \\kind = "tts"
+        \\file = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf"
+        \\voice = "liberian-voice-01"
+        \\reference_wav = "assets/voices/demo-voice.wav"
+        \\reference_text = "Hello, this is Sando, your Liberian voice. I can hear you, and I can speak."
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const result = server.warmup();
+    try std.testing.expect(result.asr_warmed);
+    try std.testing.expect(server.asr != null);
+    // The 1.9 GB TTS model does not fit this VM: warmup must skip
+    // it honestly instead of failing startup.
+    try std.testing.expect(!result.tts_warmed);
+    try std.testing.expect(std.mem.startsWith(u8, result.tts_note, "skipped:"));
 }
 
 test "integration: malformed wav is 400, then a valid asr request still works" {
