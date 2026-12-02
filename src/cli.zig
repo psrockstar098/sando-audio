@@ -2917,3 +2917,143 @@ test "listPluginFiles lists .so files in a real directory" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectError(error.FileNotFound, listPluginFiles(io, alloc, ".zig-cache/tmp/does-not-exist"));
 }
+
+// ---------------------------------------------------------------------------
+// Loopback mock brain endpoint (for the converse --brain http test).
+// ---------------------------------------------------------------------------
+
+/// libc setenv/unsetenv: Zig 0.17 exposes `getenv` only, so the
+/// tests declare the setters themselves (same libc the readers
+/// already use).
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// One-shot mock OpenAI-compatible endpoint: records the
+/// Authorization header and body of the single request it serves
+/// and answers with one SSE content chunk. Runs on its own thread
+/// on an ephemeral port; never joined — process exit ends it.
+const CliLoopbackBrain = struct {
+    port: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    auth_buf: [512]u8 = undefined,
+    auth_len: usize = 0,
+    auth_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    body_buf: [16384]u8 = undefined,
+    body_len: usize = 0,
+    body_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    reply_text: []const u8 = "Hello from the mock brain endpoint.",
+};
+
+fn cliLoopbackBrainThread(state: *CliLoopbackBrain, io: std.Io) void {
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch return;
+    var listener = addr.listen(io, .{}) catch return;
+    defer listener.deinit(io);
+    state.port.store(listener.socket.address.getPort(), .release);
+    state.ready.store(true, .release);
+    var stream = listener.accept(io) catch return;
+    defer stream.close(io);
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [8192]u8 = undefined;
+    var reader = stream.reader(io, &in_buf);
+    var writer = stream.writer(io, &out_buf);
+    var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+    var req = http_server.receiveHead() catch return;
+    var hit = req.iterateHeaders();
+    while (hit.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            const n = @min(h.value.len, state.auth_buf.len);
+            @memcpy(state.auth_buf[0..n], h.value[0..n]);
+            state.auth_len = n;
+            state.auth_seen.store(true, .release);
+        }
+    }
+    var body_storage: [16384]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&body_storage);
+    if (req.head.content_length) |len| {
+        if (len > 0) {
+            var rbuf: [4096]u8 = undefined;
+            const body_reader = req.readerExpectContinue(&rbuf) catch null;
+            if (body_reader) |br| {
+                if (br.readAllocShort(fba.allocator(), 16384) catch null) |b| {
+                    const n = @min(b.len, state.body_buf.len);
+                    @memcpy(state.body_buf[0..n], b[0..n]);
+                    state.body_len = n;
+                    state.body_seen.store(true, .release);
+                }
+            }
+        }
+    }
+    var sse_buf: [1024]u8 = undefined;
+    const sse = std.fmt.bufPrint(&sse_buf, "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n\ndata: [DONE]\n\n", .{state.reply_text}) catch return;
+    req.respond(sse, .{ .status = .ok, .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }} }) catch return;
+}
+
+test "converse --brain http sends the system prompt, sampling, and key to the endpoint" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    _ = unsetenv("SANDO_BRAIN_API_KEY");
+    _ = setenv("SANDO_BRAIN_API_KEY", "verify-key-abc", 1);
+    defer _ = unsetenv("SANDO_BRAIN_API_KEY");
+
+    var endpoint = CliLoopbackBrain{};
+    const mock_thread = try std.Thread.spawn(.{}, cliLoopbackBrainThread, .{&endpoint, io});
+    _ = mock_thread; // Never joined: process exit ends it.
+    var waited: u32 = 0;
+    while (!endpoint.ready.load(.acquire)) : (waited += 1) {
+        if (waited > 50_000_000) return error.TestFailed;
+    }
+    const brain_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1/chat/completions", .{endpoint.port.load(.acquire)});
+    defer alloc.free(brain_url);
+    const cfg_text = try std.fmt.allocPrint(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[persona]
+        \\system_prompt = "You are Test Sando, a test persona."
+        \\[brain]
+        \\url = "{s}"
+        \\model = "verify-model"
+        \\temperature = 1.3
+        \\max_tokens = 42
+        \\
+    , .{brain_url});
+    defer alloc.free(cfg_text);
+    var cfg = try config.parse(alloc, cfg_text);
+    defer cfg.deinit();
+
+    // Build the brain exactly the way cmdConverse does: CLI flags
+    // win, else [brain] config; the key comes from the environment
+    // only. The operator persona override rides on the session, so
+    // the endpoint must see it as a real system message.
+    var http_sender = brain.StdHttpSender{};
+    var brain_cfg = resolveBrain(&cfg, null, null, null, null);
+    brain_cfg.api_key = oneapi.readBrainApiKey();
+    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, brain_cfg.api_key, brain_cfg.temperature, brain_cfg.max_tokens, http_sender.asSender());
+    var conv = try conversation.Conversation.init(alloc, io, http_brain.asBrain(), "v1", "en");
+    defer conv.deinit();
+    if (cfg.persona_prompt) |p| conv.session.system_prompt = p;
+    var result = try conv.processText("hello");
+    defer result.deinit(alloc);
+    // The reply came from the mock endpoint, not the canned mock
+    // brain — and the turn says the configured brain ran.
+    try std.testing.expectEqualStrings("Hello from the mock brain endpoint.", result.reply);
+    try std.testing.expect(result.brain == .ran);
+    try std.testing.expect(result.brain_note == null);
+    // The endpoint saw the key, the operator's system prompt as a
+    // real system message (first, before the user turn), the
+    // sampling settings, and the model.
+    try std.testing.expect(endpoint.auth_seen.load(.acquire));
+    try std.testing.expectEqualStrings("Bearer verify-key-abc", endpoint.auth_buf[0..endpoint.auth_len]);
+    try std.testing.expect(endpoint.body_seen.load(.acquire));
+    const seen_body = endpoint.body_buf[0..endpoint.body_len];
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"model\":\"verify-model\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"role\":\"system\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"content\":\"You are Test Sando, a test persona.\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"role\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"temperature\":1.3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"max_tokens\":42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen_body, "\"role\":\"system\"").? < std.mem.indexOf(u8, seen_body, "\"role\":\"user\"").?);
+}
