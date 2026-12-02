@@ -96,6 +96,12 @@ sando-audio doctor
 Place GGUF/ONNX weights in `models/` and list them in the config.
 The engine never downloads weights.
 
+Keys go in the environment, or in a `.env` file in the run
+directory (`SANDO_API_KEY`, `SANDO_BRAIN_API_KEY` — one
+`KEY=value` per line, `#` comments, quotes stripped; the real
+environment wins over `.env`). Never in the config file:
+`.env` is gitignored, so it can never be committed.
+
 ## Use
 
 ```sh

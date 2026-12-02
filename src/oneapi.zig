@@ -111,10 +111,13 @@ pub fn errorJson(alloc: std.mem.Allocator, err_code: ApiErrorCode, message: []co
     return std.fmt.allocPrint(alloc, "{{\"error\":{{\"code\":\"{s}\",\"message\":\"{s}\"}}}}", .{ err_code.code(), escaped });
 }
 
-/// The API key, from the environment only (`SANDO_API_KEY`). Never
-/// read from a file, never given a default, never logged. Returns
-/// null when unset (open dev mode — the server must warn loudly).
-/// The returned slice is borrowed from the process environment.
+/// The API key, from the environment only (`SANDO_API_KEY`).
+/// Never read from the config file, never given a default, never
+/// logged. Returns null when unset (open dev mode — the server
+/// must warn loudly). The returned slice is borrowed from the
+/// process environment. (The CLI fills the environment from a
+/// `.env` file at startup when one exists — see `loadDotEnv` —
+/// but the config file is never a key source.)
 pub fn readApiKey() ?[]const u8 {
     const raw = std.c.getenv("SANDO_API_KEY") orelse return null;
     const key = std.mem.span(raw);
@@ -124,15 +127,87 @@ pub fn readApiKey() ?[]const u8 {
 
 /// The brain key, from the environment only
 /// (`SANDO_BRAIN_API_KEY`). Same rules as `readApiKey`: never
-/// read from a file, never a CLI flag, never logged, never given
-/// a default. Returns null when unset — the brain then talks to
-/// its endpoint without an Authorization header (local Ollama).
-/// The returned slice is borrowed from the process environment.
+/// read from the config file, never a CLI flag, never logged,
+/// never given a default. Returns null when unset — the brain
+/// then talks to its endpoint without an Authorization header
+/// (local Ollama). The returned slice is borrowed from the
+/// process environment.
 pub fn readBrainApiKey() ?[]const u8 {
     const raw = std.c.getenv("SANDO_BRAIN_API_KEY") orelse return null;
     const key = std.mem.span(raw);
     if (key.len == 0) return null;
     return key;
+}
+
+/// libc setenv/unsetenv: Zig 0.17 exposes `getenv` only, so the
+/// .env loader declares the setters itself (same libc the
+/// readers above already use). setenv copies both strings, so
+/// the caller's buffers may be freed right after the call.
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// NUL-terminated copy of `s` (same helper as audiocpp.zig:
+/// std 0.17 has no `Allocator.dupeZ`). The caller frees it.
+fn dupeZ(alloc: std.mem.Allocator, s: []const u8) ![:0]const u8 {
+    const buf = try alloc.allocSentinel(u8, s.len, 0);
+    @memcpy(buf[0..s.len], s);
+    return buf[0..s.len :0];
+}
+
+/// Load a `.env` file (`KEY=value` lines) into the process
+/// environment, so the owner can drop keys in a file instead of
+/// exporting them every time. Rules:
+/// - Blank lines and full-line `#` comments are ignored; an
+///   optional `export ` prefix is accepted.
+/// - Surrounding single or double quotes are stripped from the
+///   value (`KEY="a b"` → `a b`).
+/// - A variable already set in the real environment is NEVER
+///   overwritten — the real environment wins.
+/// - A missing file is fine (no-op); any other read error is
+///   returned to the caller.
+/// - Lines without `=`, with an empty key, or with whitespace in
+///   the key are ignored.
+/// The file itself is never committed (`.env` + `.env.*` are in
+/// .gitignore) and the values are never logged — this only fills
+/// the process environment that `readApiKey` / `readBrainApiKey`
+/// already read from.
+pub fn loadDotEnvFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer alloc.free(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] == '#') continue;
+        const rest = if (std.mem.startsWith(u8, line, "export ")) std.mem.trim(u8, line["export ".len..], " \t") else line;
+        if (rest.len == 0 or rest[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, rest, '=') orelse continue;
+        const key = std.mem.trim(u8, rest[0..eq], " \t");
+        if (key.len == 0) continue;
+        if (std.mem.indexOfAny(u8, key, " \t") != null) continue;
+        var value = std.mem.trim(u8, rest[eq + 1 ..], " \t");
+        if (value.len >= 2 and ((value[0] == '"' and value[value.len - 1] == '"') or (value[0] == '\'' and value[value.len - 1] == '\''))) {
+            value = value[1 .. value.len - 1];
+        }
+        const key_z = try dupeZ(alloc, key);
+        defer alloc.free(key_z);
+        // Real environment wins: never overwrite a variable that
+        // is already set, even to an empty value.
+        if (std.c.getenv(key_z) != null) continue;
+        const value_z = try dupeZ(alloc, value);
+        defer alloc.free(value_z);
+        _ = setenv(key_z, value_z, 1);
+    }
+}
+
+/// Load `.env` from the working directory, if one exists. A
+/// missing file is a no-op. Called once at CLI startup, before
+/// any key is read.
+pub fn loadDotEnv(alloc: std.mem.Allocator, io: std.Io) !void {
+    return loadDotEnvFile(alloc, io, ".env");
 }
 
 /// Compare a presented `Authorization: Bearer <key>` header value
@@ -400,6 +475,77 @@ test "checkAuth: bearer compare" {
     try std.testing.expect(!checkAuth("s3cret", "Basic s3cret"));
     try std.testing.expect(!checkAuth("s3cret", null));
     try std.testing.expect(!checkAuth("s3cret", "Bearer "));
+}
+
+test "loadDotEnvFile picks up values, real env wins" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // These tests own the two key variables for their duration:
+    // start clean, restore clean at the end (the test binary is
+    // one process, so a leaked variable would pollute later tests).
+    _ = unsetenv("SANDO_BRAIN_API_KEY");
+    _ = unsetenv("SANDO_API_KEY");
+    defer {
+        _ = unsetenv("SANDO_BRAIN_API_KEY");
+        _ = unsetenv("SANDO_API_KEY");
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data =
+        \\# a comment line
+        \\
+        \\SANDO_BRAIN_API_KEY=dotenv-brain-key
+        \\SANDO_API_KEY="dotenv-api-key"
+        \\export SANDO_EXTRA = 'single quoted'
+        \\
+    });
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/.env", .{tmp.sub_path});
+    defer alloc.free(path);
+    try loadDotEnvFile(alloc, io, path);
+    try std.testing.expectEqualStrings("dotenv-brain-key", readBrainApiKey().?);
+    try std.testing.expectEqualStrings("dotenv-api-key", readApiKey().?);
+    // Real environment wins over .env: set the real value, reload,
+    // and the .env value must not overwrite it.
+    _ = setenv("SANDO_BRAIN_API_KEY", "real-env-key", 1);
+    try loadDotEnvFile(alloc, io, path);
+    try std.testing.expectEqualStrings("real-env-key", readBrainApiKey().?);
+    // A variable the .env sets that the real env does not have
+    // still lands (the export-prefixed, single-quoted one).
+    const extra = std.c.getenv("SANDO_EXTRA") orelse return error.TestFailed;
+    try std.testing.expectEqualStrings("single quoted", std.mem.span(extra));
+    _ = unsetenv("SANDO_EXTRA");
+}
+
+test "loadDotEnvFile ignores comments, blanks, and malformed lines" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    _ = unsetenv("SANDO_BRAIN_API_KEY");
+    defer _ = unsetenv("SANDO_BRAIN_API_KEY");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data =
+        \\# comment
+        \\   # indented comment
+        \\
+        \\NOEQUALS HERE
+        \\=no-key
+        \\BAD KEY = spaced-key
+        \\SANDO_BRAIN_API_KEY = spaced-value
+        \\
+    });
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/.env", .{tmp.sub_path});
+    defer alloc.free(path);
+    try loadDotEnvFile(alloc, io, path);
+    // Only the well-formed line landed, with spaces trimmed.
+    try std.testing.expectEqualStrings("spaced-value", readBrainApiKey().?);
+    // The malformed lines set nothing.
+    try std.testing.expect(std.c.getenv("NOEQUALS HERE") == null);
+    try std.testing.expect(std.c.getenv("BAD KEY") == null);
+}
+
+test "loadDotEnvFile with a missing file is a no-op" {
+    const alloc = std.testing.allocator;
+    try loadDotEnvFile(alloc, std.testing.io, ".zig-cache/tmp/does-not-exist/.env");
 }
 
 test "metrics percentiles over a known set" {
