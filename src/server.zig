@@ -30,6 +30,7 @@ const runtime = @import("runtime.zig");
 const config = @import("config.zig");
 const models = @import("models.zig");
 const audio = @import("audio.zig");
+const live_audio = @import("live_audio.zig");
 const brain = @import("brain.zig");
 const conversation = @import("conversation.zig");
 const pulse = @import("pulse.zig");
@@ -394,6 +395,7 @@ pub const Server = struct {
                 if (std.mem.eql(u8, target, "/v1/languages")) return self.handleLanguages(alloc, req);
                 if (std.mem.eql(u8, target, "/v1/conversations")) return self.handleConversationsList(alloc, req);
                 if (std.mem.eql(u8, target, "/v1/metrics")) return self.handleMetrics(alloc, req);
+                if (std.mem.eql(u8, target, "/v1/audio/devices")) return self.handleAudioDevices(alloc, req);
                 if (std.mem.startsWith(u8, target, "/v1/conversation/")) {
                     const id = target["/v1/conversation/".len..];
                     if (std.mem.indexOfScalar(u8, id, '/') == null and id.len > 0) {
@@ -458,6 +460,7 @@ pub const Server = struct {
                     if (std.mem.eql(u8, target, "/v1/languages")) break :blk "GET /v1/languages";
                     if (std.mem.eql(u8, target, "/v1/conversations")) break :blk "GET /v1/conversations";
                     if (std.mem.eql(u8, target, "/v1/metrics")) break :blk "GET /v1/metrics";
+                    if (std.mem.eql(u8, target, "/v1/audio/devices")) break :blk "GET /v1/audio/devices";
                     break :blk "GET unknown";
                 },
             },
@@ -550,6 +553,22 @@ pub const Server = struct {
         const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"version\":\"{s}\",\"phase\":5,\"auth\":{s}}}", .{
             root.version,
             if (self.opts.api_key != null) "true" else "false",
+        });
+        return self.respondJson(req, .ok, body);
+    }
+
+    /// Live audio devices: what the audio layer found on this
+    /// machine, probed at request time (a device can appear or
+    /// vanish between boots). Needs no engine and no model.
+    fn handleAudioDevices(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request) !void {
+        const kind = live_audio.probe();
+        const body = try std.fmt.allocPrint(alloc, "{{\"device\":\"{s}\",\"has_alsa\":{s},\"sample_rate\":{d},\"channels\":{d},\"frame_ms\":{d},\"target_latency_ms\":{d}}}", .{
+            @tagName(kind),
+            if (live_audio.has_alsa) "true" else "false",
+            live_audio.sample_rate,
+            live_audio.channels,
+            live_audio.frame_len * 1000 / live_audio.sample_rate,
+            live_audio.target_latency_ms,
         });
         return self.respondJson(req, .ok, body);
     }
@@ -1465,6 +1484,23 @@ test "integration: live loopback server, no engine, no key" {
         try std.testing.expectEqual(@as(u16, 200), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"version\":\"0.5.0\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"audio_cpp_linked\":false") != null);
+    }
+    // Audio devices: the runtime probe, no engine needed.
+    {
+        const r = try testRequestRetry(alloc, io, port, "GET /v1/audio/devices HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"sample_rate\":24000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"channels\":1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"frame_ms\":10") != null);
+        // On this build machine ALSA compiled in and the virtual
+        // rig opens, so the probe says alsa; anywhere else the
+        // honest answer is null_device.
+        if (live_audio.has_alsa) {
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "\"has_alsa\":true") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "\"device\":\"null_device\"") != null);
+        }
     }
     // Languages: all 11, Koloqua partial.
     {

@@ -1,15 +1,21 @@
-//! Audio I/O for Phase 1: WAV file reading/writing (offline mode) and a
-//! null device (silence) for smoke tests.
-//!
-//! Live capture/playback (microphone/speaker) is NOT in Phase 1: no
-//! PortAudio/ALSA backend is vendored, and this VM has no /dev/snd.
-//! Real device I/O lands in Phase 2. The engine never pretends a
-//! device exists — `live_audio_status` says so plainly.
+//! Audio I/O: WAV file reading/writing (offline mode), a null
+//! device (silence) for smoke tests, and the live ALSA backend
+//! (`live_audio.zig`): default mic capture + default speaker
+//! playback at 24 kHz mono. The engine never pretends a device
+//! exists — `live_audio_status` says plainly what compiled in,
+//! and `live devices` / GET /v1/audio/devices probe the runtime.
 
 const std = @import("std");
+const build_options = @import("build_options");
 
-/// Plain-words status for live device I/O.
-pub const live_audio_status = "unavailable: no audio device backend in Phase 1 (use --wav input for offline mode)";
+/// Plain-words status for live device I/O: what compiled in.
+/// The runtime probe (does a device actually open here?) is
+/// `live_audio.probe()`, surfaced by `live devices` and the
+/// server's GET /v1/audio/devices.
+pub const live_audio_status = if (build_options.has_alsa)
+    "alsa: default mic/speaker, 24 kHz mono (run `live devices` for the runtime probe)"
+else
+    "unavailable: no ALSA headers at build time (install libasound2-dev and rebuild; use --wav input for offline mode)";
 
 pub const WavFormat = enum { pcm16, float32 };
 

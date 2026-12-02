@@ -27,6 +27,7 @@ pub const doctor = @import("doctor.zig");
 pub const bench = @import("bench.zig");
 pub const vad = @import("vad.zig");
 pub const streaming = @import("streaming.zig");
+pub const live_audio = @import("live_audio.zig");
 pub const audiosense = @import("audiosense.zig");
 pub const voicedna = @import("voicedna.zig");
 pub const cache = @import("cache.zig");

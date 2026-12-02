@@ -33,6 +33,18 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "has_audiocpp", audiocpp_dir != null);
     options.addOption([]const u8, "audiocpp_dir", audiocpp_dir orelse "");
 
+    // Live mic/speaker (ALSA) is OPTIONAL, like audio.cpp: the
+    // backend compiles only when the ALSA headers are present
+    // (Ubuntu 24.04: libasound2-dev). Otherwise the engine builds
+    // null-device-only and the live command reports it honestly
+    // instead of failing the build (see scripts/build-safe.sh,
+    // which warns when the headers are absent).
+    const has_alsa = blk: {
+        std.Io.Dir.cwd().access(b.graph.io, "/usr/include/alsa/asoundlib.h", .{}) catch break :blk false;
+        break :blk true;
+    };
+    options.addOption(bool, "has_alsa", has_alsa);
+
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -42,6 +54,7 @@ pub fn build(b: *std.Build) void {
     // The C API uses the C allocator; libc is always linked.
     lib_mod.link_libc = true;
     linkAudiocpp(b, lib_mod, audiocpp_dir);
+    linkAlsa(b, lib_mod, has_alsa);
 
     const lib = b.addLibrary(.{
         .linkage = .static,
@@ -58,6 +71,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("sando", lib_mod);
     exe_mod.linkLibrary(lib);
     linkAudiocpp(b, exe_mod, audiocpp_dir);
+    linkAlsa(b, exe_mod, has_alsa);
 
     const exe = b.addExecutable(.{
         .name = "sando-audio",
@@ -79,6 +93,7 @@ pub fn build(b: *std.Build) void {
     // other place that sets link_libc, and it no-ops when the dir is absent).
     test_mod.link_libc = true;
     linkAudiocpp(b, test_mod, audiocpp_dir);
+    linkAlsa(b, test_mod, has_alsa);
 
     const lib_tests = b.addTest(.{ .root_module = test_mod });
 
@@ -101,6 +116,14 @@ pub fn build(b: *std.Build) void {
     run_tests.step.dependOn(&install_noop.step);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+}
+
+/// Link libasound when the ALSA headers were found. No-op
+/// otherwise: the live-audio module compiles to its null-device
+/// stub and never references the library.
+fn linkAlsa(_: *std.Build, mod: *std.Build.Module, has_alsa: bool) void {
+    if (!has_alsa) return;
+    mod.linkSystemLibrary("asound", .{});
 }
 
 /// Link the audio.cpp prebuilt shared library when a directory is given.

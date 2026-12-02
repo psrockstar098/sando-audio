@@ -6,6 +6,9 @@
 //!   sando-audio run [--config path] [--model name] [--task asr|tts|vad]
 //!                   [--mode offline|streaming] [--text "..."]
 //!                   [--wav in.wav] [--out out.wav]
+//!   sando-audio live devices | listen [--seconds n] | talk <text>
+//!                   | converse [--seconds n] [--voice name]
+//!                   [--language en] [--brain mock|http]
 //!   sando-audio bench [--config path] [--model name] [--task asr|tts]
 //!                     [--iterations n] [--text "..."]
 //!   sando-audio converse [--config path] [--wav turn.wav ...] [--interrupt in.wav]
@@ -24,6 +27,7 @@ const root = @import("root.zig");
 const audiocpp = @import("audiocpp.zig");
 const config = @import("config.zig");
 const engine = @import("engine.zig");
+const memory = @import("memory.zig");
 const runtime = @import("runtime.zig");
 const audio = @import("audio.zig");
 const doctor = @import("doctor.zig");
@@ -46,6 +50,7 @@ const evaluate = @import("evaluate.zig");
 const oneapi = @import("oneapi.zig");
 const server = @import("server.zig");
 const pulse = @import("pulse.zig");
+const live_audio = @import("live_audio.zig");
 
 pub const usage =
     \\sando-audio 0.5.0 — SANDO Audio, Phase 5 (Developer Ecosystem, Production & Applications)
@@ -58,6 +63,11 @@ pub const usage =
     \\                  [--mode offline|streaming] [--text "..."]
     \\                  [--wav in.wav] [--out out.wav] [--cache] [--voice name]
     \\  sando-audio stream [--config path] [--model name] [--wav in.wav] [--cache]
+    \\  sando-audio live devices
+    \\  sando-audio live listen [--config path] [--seconds n]
+    \\  sando-audio live talk <text> [--config path] [--voice name]
+    \\  sando-audio live converse [--config path] [--seconds n] [--voice name]
+    \\                   [--language en] [--brain mock|http]
     \\  sando-audio vad [--config path] [--model name] [--wav in.wav]
     \\  sando-audio converse [--config path] [--wav turn.wav ...] [--interrupt in.wav]
     \\                   [--brain mock|http] [--brain-url url] [--brain-model name]
@@ -222,6 +232,26 @@ pub const ModelsRemoveOpts = struct {
     config_path: []const u8,
 };
 
+/// Live microphone/speaker commands. `devices` probes the audio
+/// layer (no engine needed); `listen` captures the mic into
+/// streaming ASR and prints what it hears; `talk` speaks text
+/// through the speaker; `converse` runs the full loop — mic ->
+/// ASR -> brain -> TTS -> speaker — until --seconds elapse.
+pub const LiveConverseOpts = struct {
+    config_path: []const u8 = engine.default_config_path,
+    seconds: u64 = 30,
+    voice: []const u8 = "v1",
+    language: []const u8 = "en",
+    brain: ConverseBrain = .mock,
+};
+
+pub const LiveOpts = union(enum) {
+    devices,
+    listen: struct { config_path: []const u8 = engine.default_config_path, seconds: u64 = 10 },
+    talk: struct { config_path: []const u8 = engine.default_config_path, text: []const u8, voice: ?[]const u8 = null },
+    converse: LiveConverseOpts,
+};
+
 pub const Command = union(enum) {
     version,
     doctor,
@@ -239,6 +269,7 @@ pub const Command = union(enum) {
     models_list: struct { config_path: []const u8 },
     models_install: ModelsInstallOpts,
     models_remove: ModelsRemoveOpts,
+    live: LiveOpts,
     serve: ServeOpts,
     plugins_list: struct { dir: []const u8 },
     plugins_load: struct { path: []const u8 },
@@ -412,6 +443,69 @@ pub fn parseArgs(alloc: std.mem.Allocator, args: []const []const u8) ParseError!
         }
         if (opts.wav_in == null) return error.Usage;
         return .{ .stream = opts };
+    }
+
+    if (std.mem.eql(u8, cmd, "live")) {
+        if (args.len >= 2 and std.mem.eql(u8, args[1], "devices")) {
+            if (args.len != 2) return error.Usage;
+            return .{ .live = .devices };
+        }
+        if (args.len >= 2 and std.mem.eql(u8, args[1], "listen")) {
+            var opts = LiveOpts{ .listen = .{} };
+            var i: usize = 2;
+            while (i < args.len) : (i += 1) {
+                const a = args[i];
+                if (i + 1 < args.len and std.mem.eql(u8, a, "--config")) {
+                    opts.listen.config_path = args[i + 1];
+                    i += 1;
+                } else if (i + 1 < args.len and std.mem.eql(u8, a, "--seconds")) {
+                    opts.listen.seconds = std.fmt.parseInt(u64, args[i + 1], 10) catch return error.Usage;
+                    i += 1;
+                } else return error.Usage;
+            }
+            return .{ .live = opts };
+        }
+        if (args.len >= 3 and std.mem.eql(u8, args[1], "talk")) {
+            var opts = LiveOpts{ .talk = .{ .text = args[2] } };
+            var i: usize = 3;
+            while (i < args.len) : (i += 1) {
+                const a = args[i];
+                if (i + 1 < args.len and std.mem.eql(u8, a, "--config")) {
+                    opts.talk.config_path = args[i + 1];
+                    i += 1;
+                } else if (i + 1 < args.len and std.mem.eql(u8, a, "--voice")) {
+                    opts.talk.voice = args[i + 1];
+                    i += 1;
+                } else return error.Usage;
+            }
+            return .{ .live = opts };
+        }
+        if (args.len >= 2 and std.mem.eql(u8, args[1], "converse")) {
+            var opts = LiveOpts{ .converse = .{} };
+            var i: usize = 2;
+            while (i < args.len) : (i += 1) {
+                const a = args[i];
+                if (i + 1 < args.len and std.mem.eql(u8, a, "--config")) {
+                    opts.converse.config_path = args[i + 1];
+                    i += 1;
+                } else if (i + 1 < args.len and std.mem.eql(u8, a, "--seconds")) {
+                    opts.converse.seconds = std.fmt.parseInt(u64, args[i + 1], 10) catch return error.Usage;
+                    i += 1;
+                } else if (i + 1 < args.len and std.mem.eql(u8, a, "--voice")) {
+                    opts.converse.voice = args[i + 1];
+                    i += 1;
+                } else if (i + 1 < args.len and std.mem.eql(u8, a, "--language")) {
+                    opts.converse.language = args[i + 1];
+                    i += 1;
+                } else if (i + 1 < args.len and std.mem.eql(u8, a, "--brain")) {
+                    const b = args[i + 1];
+                    if (std.mem.eql(u8, b, "mock")) opts.converse.brain = .mock else if (std.mem.eql(u8, b, "http")) opts.converse.brain = .http else return error.Usage;
+                    i += 1;
+                } else return error.Usage;
+            }
+            return .{ .live = opts };
+        }
+        return error.Usage;
     }
 
     if (std.mem.eql(u8, cmd, "vad")) {
@@ -777,6 +871,7 @@ fn dispatch(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, cmd: Comm
         },
         .run => |opts| return cmdRun(alloc, io, out, opts),
         .stream => |opts| return cmdStream(alloc, io, out, opts),
+        .live => |opts| return cmdLive(alloc, io, out, opts),
         .vad => |opts| return cmdVad(alloc, io, out, opts),
         .converse => |opts| return cmdConverse(alloc, io, out, opts),
         .talk => |opts| return cmdTalk(alloc, io, out, opts),
@@ -1191,6 +1286,426 @@ fn cmdStream(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: St
     if (opts.cache) {
         try smart_cache.putAsr(model.language orelse "en", wav.samples, t.text);
     }
+    try out.flush();
+    return 0;
+}
+
+/// Milliseconds between two monotonic timestamps.
+fn elapsedMs(start: std.Io.Clock.Timestamp, now: std.Io.Clock.Timestamp) u64 {
+    const start_ns: i64 = @intCast(start.raw.nanoseconds);
+    const now_ns: i64 = @intCast(now.raw.nanoseconds);
+    return @intCast(@divFloor(now_ns - start_ns, 1_000_000));
+}
+
+/// Live microphone/speaker: devices / listen / talk / converse.
+fn cmdLive(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: LiveOpts) !u8 {
+    switch (opts) {
+        .devices => {
+            const kind = live_audio.probe();
+            try out.print("live audio: {s}\n", .{@tagName(kind)});
+            try out.print("  backend: {s}\n", .{if (live_audio.has_alsa) "alsa (compiled in)" else "null device (no ALSA headers at build time — install libasound2-dev and rebuild)"});
+            try out.print("  device: default mic + default speaker, {d} Hz mono, {d} ms frames, {d} ms target latency\n", .{
+                live_audio.sample_rate,
+                live_audio.frame_len * 1000 / live_audio.sample_rate,
+                live_audio.target_latency_ms,
+            });
+            if (kind == .null_device) {
+                try out.print("  note: no device opens here — capture is silence, playback is discarded (the pipeline still runs)\n", .{});
+            }
+            try out.flush();
+            return 0;
+        },
+        .listen => |o| return cmdLiveListen(alloc, io, out, o.config_path, o.seconds),
+        .talk => |o| return cmdLiveTalk(alloc, io, out, o.config_path, o.text, o.voice),
+        .converse => |o| return cmdLiveConverse(alloc, io, out, o),
+    }
+}
+
+/// Capture the mic into streaming ASR and print what is heard.
+/// Runs for --seconds, or stops early once speech ends (VAD
+/// endpoint after at least one segment). The capture thread fills
+/// the engine's input ring; this thread pops frames and pumps
+/// them through the streaming session, exactly like `stream`
+/// does for a WAV file — only the source is live.
+fn cmdLiveListen(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, config_path: []const u8, seconds: u64) !u8 {
+    var eng = loadEngine(alloc, io, config_path) catch |err| {
+        std.debug.print("cannot start engine from {s} ({t})\n", .{ config_path, err });
+        return 1;
+    };
+    defer eng.deinit();
+    eng.loadModelsForTask(.asr) catch |err| {
+        std.debug.print("cannot load asr model {s} ({t})\n", .{ eng.last_error_model orelse "?", err });
+        return 1;
+    };
+    const model = pickModel(&eng.cfg, null, .asr) orelse {
+        std.debug.print("no asr model in {s}\n", .{config_path});
+        return 1;
+    };
+    var session = eng.createSession(model.name, .asr, .streaming) catch |err| {
+        std.debug.print("cannot create session for {s} ({t})\n", .{ model.name, err });
+        return 1;
+    };
+    defer session.deinit(alloc);
+    try session.streamStart(alloc, null);
+    var live = streaming.LiveStream.init(alloc, &session, null, live_audio.sample_rate);
+    defer live.deinit();
+    try live.configureChunking();
+
+    var live_dev = live_audio.LiveAudio.init(alloc, io, &eng.input_ring, &eng.output_ring, &eng.pool);
+    try out.print("live listen: device {s}, {d} s (speak now; a pause ends the turn)\\n", .{ @tagName(live_dev.kind), seconds });
+    try out.flush();
+    live_dev.startCapture() catch |err| {
+        std.debug.print("cannot start capture ({t})\n", .{err});
+        return 1;
+    };
+    defer live_dev.stopAll();
+
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    var partials: usize = 0;
+    // Energy VAD on the captured frames: the backend emits no
+    // VAD activity events until streamFinish (Moonshine stays
+    // quiet), so without this the tracker would never see a
+    // segment and the endpoint would never fire. Mirrors
+    // cmdConverse's energy fallback for WAV turns.
+    var energy = vad.EnergyVad.init(live_audio.sample_rate);
+    while (elapsedMs(start, std.Io.Clock.Timestamp.now(io, .awake)) < seconds * 1000) {
+        if (eng.input_ring.tryPop()) |frame| {
+            const events = live.pushMic(frame.samples[0..frame.len], live_audio.sample_rate, 1) catch |err| {
+                eng.pool.release(frame);
+                std.debug.print("stream pump failed ({t})\n", .{err});
+                return 1;
+            };
+            defer {
+                for (events) |*ev| ev.deinit(alloc);
+                alloc.free(events);
+            }
+            try printPumpedEvents(out, events, &partials);
+            if (energy.feed(frame.samples[0..frame.len])) |act| try live.tracker.feed(act);
+            eng.pool.release(frame);
+            if (live.tracker.segmentCount() > 0 and live.endpointDetected(live.pushed_samples)) break;
+        } else {
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        }
+    }
+    if (live.flush()) |events| {
+        defer {
+            for (events) |*ev| ev.deinit(alloc);
+            alloc.free(events);
+        }
+        try printPumpedEvents(out, events, &partials);
+    } else |err| {
+        std.debug.print("flush failed ({t})\n", .{err});
+    }
+    var resp = try session.streamFinish();
+    defer resp.deinit();
+    const t = try resp.text();
+    try out.print("final: {s}\n", .{t.text});
+    try out.print("listen done: {d} partial(s), {d} vad segment(s), captured {d} frame(s), dropped {d}, xruns {d}\n", .{
+        partials,
+        live.tracker.segmentCount(),
+        live_dev.frames_captured.load(.acquire),
+        live_dev.frames_dropped.load(.acquire),
+        live_dev.xruns.load(.acquire),
+    });
+    try out.flush();
+    return 0;
+}
+
+/// Speak text through the default speaker: synthesize offline,
+/// chunk the audio into the engine's output ring, and let the
+/// playback thread play it. TTS is skipped honestly when the
+/// model does not fit this machine (same guard as `converse`).
+fn cmdLiveTalk(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, config_path: []const u8, text: []const u8, voice: ?[]const u8) !u8 {
+    var eng = loadEngine(alloc, io, config_path) catch |err| {
+        std.debug.print("cannot start engine from {s} ({t})\n", .{ config_path, err });
+        return 1;
+    };
+    defer eng.deinit();
+    const model = pickModel(&eng.cfg, null, .tts) orelse {
+        std.debug.print("no tts model in {s}\n", .{config_path});
+        return 1;
+    };
+    var tts_session: ?runtime.Session = null;
+    defer if (tts_session) |*s| s.deinit(alloc);
+    tts_session = try loadTtsIfFits(alloc, io, out, &eng, model);
+    if (tts_session == null) {
+        // loadTtsIfFits already printed why (model too big for
+        // this machine, or the load failed). Flush: `out` is
+        // buffered, and this early return must not swallow it.
+        try out.flush();
+        return 1;
+    }
+    var ref_wav = runtime.loadReferenceWav(alloc, io, model.reference_wav);
+    defer if (ref_wav) |*w| w.deinit(alloc);
+    const req = runtime.Request{
+        .task = .tts,
+        .mode = .offline,
+        .text = text,
+        .language = model.language,
+        .voice = voice orelse model.voice,
+        .reference_audio = if (ref_wav) |w| w.samples else null,
+        .reference_rate = if (ref_wav) |w| w.sample_rate else 24000,
+        .reference_channels = if (ref_wav) |w| w.channels else 1,
+        .reference_text = model.reference_text,
+    };
+    var resp = tts_session.?.run(io, alloc, req) catch |err| {
+        std.debug.print("tts failed ({t})\n", .{err});
+        return 1;
+    };
+    defer resp.deinit();
+    const a = resp.audio() catch |err| {
+        std.debug.print("tts produced no audio ({t})\n", .{err});
+        return 1;
+    };
+    if (a.sample_rate != live_audio.sample_rate or a.channels != 1) {
+        std.debug.print("tts audio is {d} Hz {d} ch; the live device is 24 kHz mono (resampling is not implemented)\n", .{ a.sample_rate, a.channels });
+        return 1;
+    }
+    var live_dev = live_audio.LiveAudio.init(alloc, io, &eng.input_ring, &eng.output_ring, &eng.pool);
+    try out.print("live talk: device {s}, \"{s}\" ({d} samples @ {d} Hz)\n", .{ @tagName(live_dev.kind), text, a.samples.len, a.sample_rate });
+    try out.flush();
+    try live_dev.startPlayback();
+    defer live_dev.stopAll();
+    const frames = live_audio.pushAudioToRing(io, &eng.pool, &eng.output_ring, a.samples) catch |err| {
+        std.debug.print("cannot queue audio ({t})\n", .{err});
+        return 1;
+    };
+    // Wait until the speaker has played every frame (or 5 s past
+    // the audio's own duration, so a stuck device fails loudly).
+    const deadline_ms = a.samples.len * 1000 / @as(usize, a.sample_rate) + 5000;
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    while (live_dev.frames_played.load(.acquire) < frames) {
+        if (elapsedMs(start, std.Io.Clock.Timestamp.now(io, .awake)) > deadline_ms) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try out.print("played {d} frame(s), xruns {d}\n", .{ frames, live_dev.xruns.load(.acquire) });
+    try out.flush();
+    return 0;
+}
+
+/// Delivers spoken TTS audio to the speaker: chunks the sentence's
+/// samples into pool frames and pushes them to the output ring
+/// (blocking while full — the speaker must hear every frame).
+/// An error here is recorded by the conversation (tts_out_errors),
+/// never fatal to the turn.
+const LiveTtsCtx = struct {
+    io: std.Io,
+    pool: *memory.FramePool,
+    ring: *memory.BoundedQueue(*memory.Frame),
+
+    fn deliver(ctx: *anyopaque, sentence_text: []const u8, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+        const c: *@This() = @ptrCast(@alignCast(ctx));
+        _ = sentence_text;
+        if (sample_rate != live_audio.sample_rate or channels != 1) return error.UnsupportedFormat;
+        _ = try live_audio.pushAudioToRing(c.io, c.pool, c.ring, samples);
+    }
+};
+
+/// One turn of a live conversation: prints the "Sando: " prefix,
+/// then the brain's reply streams live through the echo while
+/// `processAudio` runs, then the transcript and leg summary.
+/// (Mirrors runConverseTurn, but the TTS audio goes to the
+/// speaker through LiveTtsCtx instead of to WAV files.)
+fn runLiveTurn(
+    alloc: std.mem.Allocator,
+    out: *std.Io.Writer,
+    conv: *conversation.Conversation,
+    samples: []const f32,
+    sample_rate: u32,
+    channels: u8,
+    turn_no: usize,
+) !void {
+    try out.print("--- turn {d} ---\nSando: ", .{turn_no});
+    try out.flush();
+    var result = try conv.processAudio(samples, sample_rate, channels);
+    defer result.deinit(alloc);
+    try out.print("\n  you said: \"{s}\"\n", .{result.transcript});
+    if (language.identify(alloc, result.transcript, null)) |id| {
+        const route = adaptive_ear.routeFor(id.language);
+        const rep = adaptive_ear.report(alloc, &route) catch null;
+        if (rep) |r| {
+            defer alloc.free(r);
+            try out.print("  {s} (confidence {d:.2}, {d}/{d} tokens scored)\n", .{ r, id.confidence, id.scored, id.tokens });
+        }
+    } else |_| {}
+    if (result.partial_reply) |p| try out.print("  reply cut short at: \"{s}\"\n", .{p});
+    if (result.interrupt_text) |t| try out.print("  interrupted by: \"{s}\"\n", .{t});
+    if (result.pulse_note) |n| try out.print("  {s}\n", .{n});
+    if (result.pulse_context) |ctx| try out.print("  pulse context:\n{s}\n", .{ctx});
+    try out.print("  legs: asr={s} brain={s} tts={s} pulse={s} (spoken {d}, cached {d}, skipped {d}, tts errors {d})\n", .{
+        @tagName(result.asr),
+        @tagName(result.brain),
+        @tagName(result.tts),
+        @tagName(result.pulse),
+        result.sentences_spoken,
+        result.sentences_from_cache,
+        result.sentences_skipped,
+        result.tts_out_errors,
+    });
+    try out.print("  barge-in: {s}\n", .{if (result.barged_in) "yes" else "no"});
+    try out.flush();
+}
+
+/// The full live loop: mic -> streaming ASR/VAD -> brain -> TTS
+/// -> speaker, until --seconds elapse. Captured frames are pumped
+/// through the streaming session (live partials + VAD endpoint);
+/// each turn's audio is collected and run through the
+/// conversation, whose TTS audio goes to the speaker. The TTS leg
+/// is optional (a model too big for this machine is skipped
+/// honestly, like `converse`); the ASR leg is fatal when missing.
+fn cmdLiveConverse(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: LiveConverseOpts) !u8 {
+    const config_path = opts.config_path;
+    var eng = loadEngine(alloc, io, config_path) catch |err| {
+        std.debug.print("cannot start engine from {s} ({t})\n", .{ config_path, err });
+        return 1;
+    };
+    defer eng.deinit();
+    eng.loadModelsForTask(.asr) catch |err| {
+        std.debug.print("cannot load asr model {s} ({t})\n", .{ eng.last_error_model orelse "?", err });
+        return 1;
+    };
+    const asr_model = pickModel(&eng.cfg, null, .asr) orelse {
+        std.debug.print("no asr model in {s}\n", .{config_path});
+        return 1;
+    };
+    var asr_session = eng.createSession(asr_model.name, .asr, .streaming) catch |err| {
+        std.debug.print("cannot create session for {s} ({t})\n", .{ asr_model.name, err });
+        return 1;
+    };
+    defer asr_session.deinit(alloc);
+    try asr_session.streamStart(alloc, null);
+    var live = streaming.LiveStream.init(alloc, &asr_session, null, live_audio.sample_rate);
+    defer live.deinit();
+    try live.configureChunking();
+    // The turn transcript runs through its OWN offline ASR
+    // session (the streaming session belongs to the pump — a
+    // turn's processAudio needs an offline run). The model is
+    // shared (Fix 3 reuse); only the session state is separate.
+    var turn_asr_session = eng.createSession(asr_model.name, .asr, .offline) catch |err| {
+        std.debug.print("cannot create turn asr session for {s} ({t})\n", .{ asr_model.name, err });
+        return 1;
+    };
+    defer turn_asr_session.deinit(alloc);
+
+    var tts_session: ?runtime.Session = null;
+    defer if (tts_session) |*s| s.deinit(alloc);
+    var tts_model_ref: ?*const config.ModelEntry = null;
+    if (pickModel(&eng.cfg, null, .tts)) |tts_model| {
+        tts_session = try loadTtsIfFits(alloc, io, out, &eng, tts_model);
+        tts_model_ref = tts_model;
+    } else {
+        try out.print("tts skipped: no tts model in {s}\n", .{config_path});
+    }
+
+    var mock = brain.MockBrain{};
+    var http_sender = brain.StdHttpSender{};
+    const brain_cfg = resolveBrain(&eng.cfg, null, null);
+    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, http_sender.asSender());
+    const brain_value: brain.Brain = switch (opts.brain) {
+        .mock => mock.asBrain(),
+        .http => http_brain.asBrain(),
+    };
+    var conv = conversation.Conversation.init(alloc, io, brain_value, opts.voice, opts.language) catch |err| {
+        std.debug.print("cannot start conversation ({t})\n", .{err});
+        return 1;
+    };
+    defer conv.deinit();
+    if (eng.cfg.persona_prompt) |p| conv.session.system_prompt = p;
+    if (tts_model_ref) |m| {
+        conv.session.reference_wav = m.reference_wav;
+        conv.session.reference_text = m.reference_text;
+    }
+    if (tts_session) |*s| conv.tts = s;
+    conv.asr = &turn_asr_session;
+    conv.echo = out;
+    var tts_ctx = LiveTtsCtx{ .io = io, .pool = &eng.pool, .ring = &eng.output_ring };
+    conv.on_tts_audio = LiveTtsCtx.deliver;
+    conv.tts_audio_ctx = &tts_ctx;
+
+    var live_dev = live_audio.LiveAudio.init(alloc, io, &eng.input_ring, &eng.output_ring, &eng.pool);
+    try out.print("live converse: device {s}, {d} s, brain {s} (speak now; a pause ends each turn)\n", .{ @tagName(live_dev.kind), opts.seconds, @tagName(opts.brain) });
+    try out.flush();
+    live_dev.startCapture() catch |err| {
+        std.debug.print("cannot start capture ({t})\n", .{err});
+        return 1;
+    };
+    live_dev.startPlayback() catch |err| {
+        std.debug.print("cannot start playback ({t})\n", .{err});
+        return 1;
+    };
+    defer live_dev.stopAll();
+
+    var pending = std.ArrayList(f32).empty;
+    defer pending.deinit(alloc);
+    var turn_no: usize = 0;
+    var partials: usize = 0;
+    // Segments at the start of the current turn: the tracker only
+    // grows, so a new turn needs a NEW segment, not just any.
+    var segments_at_turn_start: usize = 0;
+    // Energy VAD on the captured frames (see cmdLiveListen):
+    // without it the tracker never sees a segment on this
+    // backend and no turn ever fires.
+    var energy = vad.EnergyVad.init(live_audio.sample_rate);
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    while (elapsedMs(start, std.Io.Clock.Timestamp.now(io, .awake)) < opts.seconds * 1000) {
+        if (eng.input_ring.tryPop()) |frame| {
+            const events = live.pushMic(frame.samples[0..frame.len], live_audio.sample_rate, 1) catch |err| {
+                eng.pool.release(frame);
+                std.debug.print("stream pump failed ({t})\n", .{err});
+                return 1;
+            };
+            defer {
+                for (events) |*ev| ev.deinit(alloc);
+                alloc.free(events);
+            }
+            try printPumpedEvents(out, events, &partials);
+            try pending.appendSlice(alloc, frame.samples[0..frame.len]);
+            if (energy.feed(frame.samples[0..frame.len])) |act| try live.tracker.feed(act);
+            eng.pool.release(frame);
+            const new_speech = live.tracker.segmentCount() > segments_at_turn_start;
+            if (new_speech and live.endpointDetected(live.pushed_samples)) {
+                turn_no += 1;
+                try runLiveTurn(alloc, out, &conv, pending.items, live_audio.sample_rate, 1, turn_no);
+                pending.clearRetainingCapacity();
+                segments_at_turn_start = live.tracker.segmentCount();
+            }
+        } else {
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        }
+    }
+    // Speech cut off by the time limit still gets heard — but
+    // silence does not become a turn: the pending buffer holds
+    // every captured frame, including quiet ones. A turn fires
+    // only when the user was mid-speech or a segment closed
+    // without an endpoint firing first.
+    const unanswered_speech = live.tracker.in_speech or live.tracker.segmentCount() > segments_at_turn_start;
+    if (pending.items.len > 0 and unanswered_speech) {
+        if (live.tracker.in_speech) try live.tracker.finish(live.pushed_samples);
+        turn_no += 1;
+        try runLiveTurn(alloc, out, &conv, pending.items, live_audio.sample_rate, 1, turn_no);
+    }
+    if (live.flush()) |events| {
+        defer {
+            for (events) |*ev| ev.deinit(alloc);
+            alloc.free(events);
+        }
+        try printPumpedEvents(out, events, &partials);
+    } else |err| {
+        std.debug.print("flush failed ({t})\n", .{err});
+    }
+    var resp = try asr_session.streamFinish();
+    defer resp.deinit();
+    const t = try resp.text();
+    try out.print("converse done: {d} turn(s), {d} partial(s), {d} vad segment(s), captured {d} frame(s), dropped {d}, played {d} frame(s), xruns {d}\n", .{
+        turn_no,
+        partials,
+        live.tracker.segmentCount(),
+        live_dev.frames_captured.load(.acquire),
+        live_dev.frames_dropped.load(.acquire),
+        live_dev.frames_played.load(.acquire),
+        live_dev.xruns.load(.acquire),
+    });
+    try out.print("stream final: {s}\n", .{t.text});
     try out.flush();
     return 0;
 }
@@ -2099,6 +2614,17 @@ test "parseArgs accepts the main commands" {
     try std.testing.expectEqualStrings("kq", tk.talk.language);
     try std.testing.expectEqual(@as(usize, 1), tk.talk.correct.len);
     try std.testing.expectEqualStrings("the=de", tk.talk.correct[0]);
+    const ld = try parseArgs(alloc, &.{"live", "devices"});
+    try std.testing.expect(ld.live == .devices);
+    const ll2 = try parseArgs(alloc, &.{ "live", "listen", "--seconds", "5" });
+    try std.testing.expectEqual(@as(u64, 5), ll2.live.listen.seconds);
+    const lt = try parseArgs(alloc, &.{ "live", "talk", "hello", "--voice", "v1" });
+    try std.testing.expectEqualStrings("hello", lt.live.talk.text);
+    try std.testing.expectEqualStrings("v1", lt.live.talk.voice.?);
+    const lc = try parseArgs(alloc, &.{ "live", "converse", "--seconds", "30", "--brain", "http", "--language", "kq" });
+    try std.testing.expectEqual(@as(u64, 30), lc.live.converse.seconds);
+    try std.testing.expect(lc.live.converse.brain == .http);
+    try std.testing.expectEqualStrings("kq", lc.live.converse.language);
 }
 
 test "parseArgs rejects bad input" {
@@ -2119,6 +2645,11 @@ test "parseArgs rejects bad input" {
     try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "language", "evaluate", "--limit", "0" }));
     try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "languageforge", "validate" }));
     try std.testing.expectError(error.Usage, parseArgs(alloc, &.{"talk"}));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{"live"}));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "live", "frobnicate" }));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "live", "talk" }));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "live", "listen", "--seconds", "soon" }));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "live", "converse", "--brain", "telepathy" }));
 }
 
 test "parseArgs accepts converse with repeatable --wav" {
