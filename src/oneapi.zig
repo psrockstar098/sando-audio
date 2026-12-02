@@ -192,6 +192,13 @@ pub const Metrics = struct {
     asr_latencies_ms: [64]f64 = std.mem.zeroes([64]f64),
     asr_latency_count: usize = 0,
     asr_latency_next: usize = 0,
+    /// Last 64 streaming-ASR times-to-first-result in ms (ring,
+    /// Feature 1): from the first chunk pushed to the first text
+    /// event written. With Moonshine the first text is the final
+    /// (no partials), so TTFR equals time-to-final there.
+    asr_ttfr_ms: [64]f64 = std.mem.zeroes([64]f64),
+    asr_ttfr_count: usize = 0,
+    asr_ttfr_next: usize = 0,
     /// Last error code seen (for the metrics page), if any.
     last_error: ?[]const u8 = null,
     alloc: std.mem.Allocator,
@@ -240,6 +247,15 @@ pub const Metrics = struct {
         if (self.asr_latency_count < self.asr_latencies_ms.len) self.asr_latency_count += 1;
     }
 
+    /// Record one streaming-ASR time-to-first-result (Feature 1).
+    pub fn recordAsrTtfr(self: *Metrics, ms: f64) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.asr_ttfr_ms[self.asr_ttfr_next] = ms;
+        self.asr_ttfr_next = (self.asr_ttfr_next + 1) % self.asr_ttfr_ms.len;
+        if (self.asr_ttfr_count < self.asr_ttfr_ms.len) self.asr_ttfr_count += 1;
+    }
+
     /// Record the last error code seen. (Fix 2: the server used to
     /// write `metrics.last_error` directly from request handlers.)
     pub fn setLastError(self: *Metrics, code: []const u8) void {
@@ -248,16 +264,23 @@ pub const Metrics = struct {
         self.last_error = code;
     }
 
-    fn sortedLatencies(self: *const Metrics, buf: []f64) []f64 {
-        const n = self.asr_latency_count;
+    fn sortedRing(ring: []const f64, count: usize, next: usize, buf: []f64) []f64 {
         var i: usize = 0;
-        while (i < n) : (i += 1) {
+        while (i < count) : (i += 1) {
             // Ring order: oldest first.
-            const idx = (self.asr_latency_next + self.asr_latencies_ms.len - n + i) % self.asr_latencies_ms.len;
-            buf[i] = self.asr_latencies_ms[idx];
+            const idx = (next + ring.len - count + i) % ring.len;
+            buf[i] = ring[idx];
         }
-        std.mem.sort(f64, buf[0..n], {}, std.sort.asc(f64));
-        return buf[0..n];
+        std.mem.sort(f64, buf[0..count], {}, std.sort.asc(f64));
+        return buf[0..count];
+    }
+
+    fn sortedLatencies(self: *const Metrics, buf: []f64) []f64 {
+        return sortedRing(&self.asr_latencies_ms, self.asr_latency_count, self.asr_latency_next, buf);
+    }
+
+    fn sortedTtfr(self: *const Metrics, buf: []f64) []f64 {
+        return sortedRing(&self.asr_ttfr_ms, self.asr_ttfr_count, self.asr_ttfr_next, buf);
     }
 
     /// p50/p95 of the ASR latencies seen so far. Null when no ASR
@@ -274,6 +297,23 @@ pub const Metrics = struct {
     pub fn asrPercentilesLocked(self: *const Metrics, buf: []f64) ?AsrPercentiles {
         if (self.asr_latency_count == 0) return null;
         const sorted = self.sortedLatencies(buf);
+        const p50 = sorted[(sorted.len - 1) / 2];
+        const p95 = sorted[(sorted.len * 95 / 100) -| 1];
+        return .{ .p50 = p50, .p95 = p95 };
+    }
+
+    /// p50/p95 of the streaming-ASR times-to-first-result (Feature 1).
+    /// Null when no streaming ASR request has run yet.
+    pub fn asrTtfrPercentiles(self: *Metrics, buf: []f64) ?AsrPercentiles {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.asrTtfrPercentilesLocked(buf);
+    }
+
+    /// asrTtfrPercentiles with `mu` already held (handleMetrics).
+    pub fn asrTtfrPercentilesLocked(self: *const Metrics, buf: []f64) ?AsrPercentiles {
+        if (self.asr_ttfr_count == 0) return null;
+        const sorted = self.sortedTtfr(buf);
         const p50 = sorted[(sorted.len - 1) / 2];
         const p95 = sorted[(sorted.len * 95 / 100) -| 1];
         return .{ .p50 = p50, .p95 = p95 };
@@ -366,6 +406,24 @@ test "metrics percentiles over a known set" {
     m.record("POST /v1/infer");
     try std.testing.expectEqual(@as(u64, 3), m.total_requests);
     try std.testing.expectEqual(@as(u64, 2), m.counts.get("GET /v1/health").?);
+}
+
+test "metrics ttfr percentiles over a known set" {
+    const alloc = std.testing.allocator;
+    var m = Metrics.init(alloc, std.testing.io, 0);
+    defer m.deinit();
+    var buf: [64]f64 = undefined;
+    try std.testing.expect(m.asrTtfrPercentiles(&buf) == null);
+    // 10 samples: 10..100 ms — same shape as the latency test.
+    var i: usize = 0;
+    while (i < 10) : (i += 1) m.recordAsrTtfr(@floatFromInt((i + 1) * 10));
+    const p = m.asrTtfrPercentiles(&buf).?;
+    try std.testing.expectEqual(@as(f64, 50), p.p50);
+    try std.testing.expectEqual(@as(f64, 90), p.p95);
+    // The TTFR ring is independent of the latency ring.
+    try std.testing.expect(m.asrPercentiles(&buf) == null);
+    m.recordAsrLatency(42);
+    try std.testing.expect(m.asrPercentiles(&buf) != null);
 }
 
 test "metrics percentiles empty" {

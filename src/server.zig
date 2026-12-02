@@ -41,6 +41,7 @@ const adaptive_ear = @import("adaptive_ear.zig");
 const vad = @import("vad.zig");
 const memory = @import("memory.zig");
 const cache = @import("cache.zig");
+const streaming = @import("streaming.zig");
 
 pub const default_port: u16 = 8080;
 pub const default_max_sessions: usize = 32;
@@ -1232,6 +1233,8 @@ pub const Server = struct {
         if (!std.mem.eql(u8, task, "asr")) {
             return self.respondError(alloc, req, .bad_request, "task must be one of asr, tts, vad");
         }
+        if (std.mem.eql(u8, queryValue(raw_target, "mode") orelse "offline", "streaming"))
+            return self.handleInferAsrStreaming(alloc, req, raw_target);
         if (self.eng == null)
             return self.respondError(alloc, req, .engine_unavailable, "no engine configured — start the server with a config file");
         const body = self.readBody(alloc, req, self.opts.max_body_bytes) catch |err| switch (err) {
@@ -1313,6 +1316,172 @@ pub const Server = struct {
             .latency_ms = latency_ms,
             .cached = false,
         });
+    }
+
+    /// Time-to-first-result state for one streaming request
+    /// (Feature 1): t0 is set when the first chunk is pushed, and
+    /// the first text-bearing event records the elapsed time once.
+    const StreamTtfr = struct {
+        metrics: *oneapi.Metrics,
+        t0_ms: i64,
+        recorded: bool = false,
+
+        fn record(self: *StreamTtfr, io: std.Io) void {
+            if (self.recorded) return;
+            self.recorded = true;
+            self.metrics.recordAsrTtfr(@floatFromInt(models.nowMs(io) - self.t0_ms));
+        }
+    };
+
+    /// Write one batch of drained pump events as NDJSON lines, and
+    /// record time-to-first-result on the first text-bearing event.
+    fn writeStreamEvents(self: *Server, bw: *std.http.BodyWriter, ttfr: *StreamTtfr, events: []const streaming.PumpedEvent) !void {
+        for (events) |ev| {
+            for (ev.vad) |act| {
+                try std.json.Stringify.value(.{
+                    .type = "vad",
+                    .kind = @tagName(act.kind),
+                    .sample = act.sample,
+                    .probability = act.probability,
+                }, .{}, &bw.writer);
+                try bw.writer.writeAll("\n");
+            }
+            if (ev.text) |t| {
+                try std.json.Stringify.value(.{
+                    .type = "partial",
+                    .text = t,
+                    .final = ev.is_final,
+                }, .{}, &bw.writer);
+                try bw.writer.writeAll("\n");
+                ttfr.record(self.io);
+            }
+        }
+        try bw.flush();
+    }
+
+    /// The streaming body: feed the WAV through the live stream in
+    /// 10 ms frames (LiveStream batches to the family chunk), write
+    /// NDJSON events as the pump drains them, then finish and write
+    /// the final line. Returns the first backend error, if any — the
+    /// caller turns it into an NDJSON error line (the headers are
+    /// already sent, so no 500 is possible anymore).
+    fn streamAsrBody(
+        self: *Server,
+        alloc: std.mem.Allocator,
+        bw: *std.http.BodyWriter,
+        live: *streaming.LiveStream,
+        session: *runtime.Session,
+        samples: []const f32,
+        sample_rate: u32,
+        channels: u8,
+        frame_len: usize,
+        ttfr: *StreamTtfr,
+    ) !void {
+        var offset: usize = 0;
+        while (offset < samples.len) {
+            const end = @min(offset + frame_len * channels, samples.len);
+            const chunk = samples[offset..end];
+            const events = try live.pushMic(chunk, sample_rate, channels);
+            defer {
+                for (events) |*ev| ev.deinit(alloc);
+                alloc.free(events);
+            }
+            try self.writeStreamEvents(bw, ttfr, events);
+            offset = end;
+        }
+        // Flush the tail (< one chunk) so the last audio reaches
+        // the backend before streamFinish (Fix 5).
+        {
+            const events = try live.flush();
+            defer {
+                for (events) |*ev| ev.deinit(alloc);
+                alloc.free(events);
+            }
+            try self.writeStreamEvents(bw, ttfr, events);
+        }
+        var resp = try session.streamFinish();
+        defer resp.deinit();
+        const t = try resp.text();
+        try std.json.Stringify.value(.{
+            .type = "final",
+            .text = t.text,
+            .language = t.language,
+        }, .{}, &bw.writer);
+        try bw.writer.writeAll("\n");
+        ttfr.record(self.io);
+    }
+
+    /// Streaming ASR (Feature 1): POST /v1/infer?task=asr&mode=streaming.
+    /// The request body is a complete WAV (same caps as the offline
+    /// path); the RESPONSE streams NDJSON lines as the pump drains
+    /// events. Moonshine via audio.cpp 0.9.5 emits no partial
+    /// transcripts (verified on 6.4 s and 19 s clips), so in practice
+    /// the only text line is the final one — the protocol is in
+    /// place and partials will flow if a future backend emits them.
+    /// A fresh streaming session is created per request (the model
+    /// stays loaded, Fix 3) and dropped at the end, so no re-arm
+    /// state can go stale. The session is its own handle, so the run
+    /// does not hold asr_mu (separate handles may run concurrently
+    /// per the audio.cpp header); creation is serialized inside the
+    /// engine (rt_mu, Fix 2). The request body is read whole before
+    /// streaming starts: true incremental upload (processing a
+    /// chunked request body as it arrives) is a later step — the
+    /// response already streams.
+    fn handleInferAsrStreaming(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, raw_target: []const u8) !void {
+        if (self.eng == null)
+            return self.respondError(alloc, req, .engine_unavailable, "no engine configured — start the server with a config file");
+        const eng = &self.eng.?;
+        const body = self.readBody(alloc, req, self.opts.max_body_bytes) catch |err| switch (err) {
+            error.TooLarge => return self.respondError(alloc, req, .too_large, "WAV body over the 8 MiB cap"),
+            error.BadExpectation => return self.respondError(alloc, req, .bad_request, "unsupported Expect header (only 100-continue)"),
+            else => return self.respondError(alloc, req, .internal, @errorName(err)),
+        } orelse return self.respondError(alloc, req, .bad_request, "infer needs a WAV body");
+        var wav = audio.parseWav(alloc, body) catch
+            return self.respondError(alloc, req, .bad_request, "body is not a valid WAV file");
+        defer wav.deinit(alloc);
+        // The language comes from the final transcript, not the query.
+        _ = raw_target;
+        eng.loadModelsForTask(.asr) catch |err| {
+            const msg = try std.fmt.allocPrint(alloc, "ASR unavailable: {t}", .{err});
+            return self.respondError(alloc, req, .asr_unavailable, msg);
+        };
+        const model = pickAsrModel(&eng.cfg) orelse
+            return self.respondError(alloc, req, .asr_unavailable, "no asr model in config");
+        var session = eng.createSession(model.name, .asr, .streaming) catch |err| {
+            const msg = try std.fmt.allocPrint(alloc, "ASR unavailable: {t}", .{err});
+            return self.respondError(alloc, req, .asr_unavailable, msg);
+        };
+        // Deinit with the SERVER allocator, not the request arena:
+        // the session was created from the runtime's allocator
+        // (rt.alloc == self.alloc), and the arena's free is a
+        // no-op — deiniting with the arena leaks the 4-byte backend
+        // name copy on every streaming request.
+        defer session.deinit(self.alloc);
+        session.streamStart(alloc, null) catch |err| {
+            const msg = try std.fmt.allocPrint(alloc, "ASR stream failed to start ({t})", .{err});
+            return self.respondError(alloc, req, .internal, msg);
+        };
+        var live = streaming.LiveStream.init(alloc, &session, null, wav.sample_rate);
+        defer live.deinit();
+        // Adopt the family's preferred chunk size; a failure leaves
+        // the LiveStream default (80 ms).
+        live.configureChunking() catch {};
+        var buf: [4096]u8 = undefined;
+        var bw = try req.respondStreaming(&buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/x-ndjson" }},
+            },
+        });
+        var ttfr = StreamTtfr{ .metrics = &self.metrics, .t0_ms = models.nowMs(self.io) };
+        self.streamAsrBody(alloc, &bw, &live, &session, wav.samples, wav.sample_rate, wav.channels, eng.frameLen(), &ttfr) catch |err| {
+            // The headers are already sent: report the failure as
+            // an NDJSON error line, not a 500.
+            std.json.Stringify.value(.{ .type = "error", .message = @errorName(err) }, .{}, &bw.writer) catch {};
+            bw.writer.writeAll("\n") catch {};
+        };
+        try bw.end();
     }
 
     fn handleInferVad(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request) !void {
@@ -1472,6 +1641,7 @@ pub const Server = struct {
         self.metrics.lock();
         defer self.metrics.unlock();
         const pct = self.metrics.asrPercentilesLocked(&lat_buf);
+        const ttfr_pct = self.metrics.asrTtfrPercentilesLocked(&lat_buf);
         var routes = std.ArrayList(RouteCountJson).empty;
         var it = self.metrics.counts.iterator();
         while (it.next()) |kv| {
@@ -1500,6 +1670,8 @@ pub const Server = struct {
                 .count = self.metrics.asr_latency_count,
                 .p50_ms = if (pct) |p| p.p50 else null,
                 .p95_ms = if (pct) |p| p.p95 else null,
+                .ttfr_p50_ms = if (ttfr_pct) |p| p.p50 else null,
+                .ttfr_p95_ms = if (ttfr_pct) |p| p.p95 else null,
             },
             .rings = .{
                 .input_len = input_len,
@@ -1625,6 +1797,39 @@ fn testRequestRetry(alloc: std.mem.Allocator, io: std.Io, port: u16, request: []
         };
     }
     return error.ConnectionRefused;
+}
+
+/// Like testRequest, but reads until the connection closes. The
+/// streaming endpoint writes its NDJSON body over seconds, so one
+/// short read may return only the first chunk.
+fn testRequestFull(alloc: std.mem.Allocator, io: std.Io, port: u16, request: []const u8) !TestResponse {
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    try writer.interface.writeAll(request);
+    try writer.interface.flush();
+    var rbuf: [8192]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(alloc);
+    while (true) {
+        const chunk = reader.interface.readAllocShort(alloc, 8192) catch break;
+        defer alloc.free(chunk);
+        if (chunk.len == 0) break;
+        try raw.appendSlice(alloc, chunk);
+    }
+    const head_end = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.BadResponse;
+    const head = raw.items[0..head_end];
+    const first_line_end = std.mem.indexOfScalar(u8, head, '\r') orelse return error.BadResponse;
+    const first_line = head[0..first_line_end];
+    var parts = std.mem.splitScalar(u8, first_line, ' ');
+    _ = parts.next(); // HTTP/1.1
+    const code_str = parts.next() orelse return error.BadResponse;
+    const status = try std.fmt.parseInt(u16, code_str, 10);
+    const body = try alloc.dupe(u8, raw.items[head_end + 4 ..]);
+    return .{ .status = status, .body = body };
 }
 
 /// Pull the `total_requests` number out of a /v1/metrics body.
@@ -2245,6 +2450,56 @@ test "integration: metrics reports the audio ring fill levels" {
     try std.testing.expect(std.mem.indexOf(u8, r.body, "\"input_cap\":64") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.body, "\"output_len\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.body, "\"output_cap\":64") != null);
+}
+
+test "integration: streaming asr returns ndjson events ending with the final transcript" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // Gate: needs the Moonshine model on disk.
+    const model_path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, model_path, .{}) catch return error.SkipZigTest;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const wav_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "assets/voices/demo-voice.wav", alloc, .limited(1 << 20));
+    defer alloc.free(wav_bytes);
+    const header = try std.fmt.allocPrint(alloc, "POST /v1/infer?task=asr&mode=streaming HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{wav_bytes.len});
+    defer alloc.free(header);
+    const req = try alloc.alloc(u8, header.len + wav_bytes.len);
+    defer alloc.free(req);
+    @memcpy(req[0..header.len], header);
+    @memcpy(req[header.len..], wav_bytes);
+    // Read until close: the NDJSON body streams over seconds.
+    const r = try testRequestFull(alloc, io, port, req);
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"type\":\"final\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "Hello, this is Sando") != null);
+    // TTFR was recorded for the streaming request (a number, not null).
+    const m = try testRequestRetry(alloc, io, port, "GET /v1/metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    defer alloc.free(m.body);
+    try std.testing.expect(std.mem.indexOf(u8, m.body, "\"ttfr_p50_ms\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m.body, "\"ttfr_p50_ms\":null") == null);
 }
 
 test "integration: health answers immediately while an asr request runs" {

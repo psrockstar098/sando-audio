@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const audiocpp = @import("audiocpp.zig");
+const audio = @import("audio.zig");
 const memory = @import("memory.zig");
 const runtime = @import("runtime.zig");
 const vad = @import("vad.zig");
@@ -603,6 +604,67 @@ test "LiveStream batches 10 ms pushes to chunk_samples and flushes the remainder
     try std.testing.expectEqual(@as(i64, 1440), live.pushed_samples);
     for (out[0..n]) |*ev| ev.deinit(arena.allocator());
     arena.reset();
+}
+
+test "StreamPump drains chunked audio and the final transcript is complete" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // Gate: needs the live streaming ASR backend and the Moonshine
+    // model on disk.
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
+    var rt = try runtime.Runtime.init(alloc, io);
+    defer rt.deinit();
+    try rt.loadModel("moonshine-small", path, null);
+    var session = try rt.createSession("moonshine-small", .asr, .streaming, null, 0, 1);
+    defer session.deinit(alloc);
+    try session.streamStart(alloc, null);
+
+    var pump = StreamPump{ .session = &session };
+    const policy = try pump.policy();
+    // The family's preferred chunk, or 80 ms when it names none.
+    const chunk: usize = if (policy.chunk_samples > 0) @intCast(policy.chunk_samples) else 1920;
+    const wav_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "assets/voices/demo-voice.wav", alloc, .limited(1 << 20));
+    defer alloc.free(wav_bytes);
+    var wav = try audio.parseWav(alloc, wav_bytes);
+    defer wav.deinit(alloc);
+
+    // Push the clip in policy-sized chunks, draining whatever the
+    // backend yields per push (the per-push drain is the mechanism
+    // the streaming endpoint relies on).
+    var offset: usize = 0;
+    var start_sample: i64 = 0;
+    var mid_stream_text: usize = 0;
+    var pushes: usize = 0;
+    const step = chunk * @as(usize, wav.channels);
+    while (offset < wav.samples.len) {
+        const end = @min(offset + step, wav.samples.len);
+        const events = try pump.push(alloc, wav.samples[offset..end], wav.sample_rate, wav.channels, start_sample);
+        defer {
+            for (events) |*ev| ev.deinit(alloc);
+            alloc.free(events);
+        }
+        for (events) |ev| {
+            if (ev.text != null) mid_stream_text += 1;
+        }
+        start_sample += @intCast(end - offset);
+        offset = end;
+        pushes += 1;
+    }
+    try std.testing.expect(pushes > 1);
+    var resp = try session.streamFinish();
+    defer resp.deinit();
+    const t = try resp.text();
+    try std.testing.expectEqualStrings("Hello, this is Sando, your Liberian voice. I can hear you, and I can speak.", t.text);
+    // Moonshine via audio.cpp 0.9.5 emits no partial transcripts:
+    // no text-bearing event arrives before streamFinish (verified
+    // on this 6.4 s clip and on a 19 s clip). The streaming
+    // protocol is exercised above — the per-push drain runs on
+    // every chunk — and partials will flow if a future backend
+    // emits them. This assertion pins the backend's real behavior
+    // so a change in it is noticed, not silently assumed.
+    try std.testing.expectEqual(@as(usize, 0), mid_stream_text);
 }
 
 test "LiveStream.pushMic recovers the stream after a backend error" {
