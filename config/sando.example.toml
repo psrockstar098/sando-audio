@@ -71,6 +71,11 @@ system_prompt = "You are Sando. Talk like a real person, not like a voice assist
 # SANDO_BRAIN_API_KEY in the environment, or drop it in a .env
 # file in the run directory (real environment wins over .env).
 # The parser rejects api_key in this file.
+# Server brain selection: the server talks to this endpoint when
+# SANDO_BRAIN_API_KEY is set OR this url differs from the default
+# below; otherwise it answers from the local mock brain. A key
+# alone selects HTTP even at the default URL; a non-default URL
+# alone selects HTTP even without a key.
 # OpenAI example (key via environment/.env only):
 #   url = "https://api.openai.com/v1/chat/completions"
 #   model = "gpt-4o-mini"

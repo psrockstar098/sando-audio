@@ -69,12 +69,33 @@ pub const ModelEntry = struct {
 /// (`SANDO_BRAIN_API_KEY`) at the call site that builds the
 /// brain, and the parser rejects `api_key` under `[brain]` — a
 /// key must never sit in a file.
+/// The default brain URL (local Ollama). The server's brain
+/// selection rule keys off this: a configured URL that differs
+/// from it counts as an operator pointing at a real endpoint
+/// (see `BrainConfig.wantsHttp`).
+pub const default_brain_url = "http://127.0.0.1:11434/v1/chat/completions";
+
 pub const BrainConfig = struct {
-    url: []const u8 = "http://127.0.0.1:11434/v1/chat/completions",
+    url: []const u8 = default_brain_url,
     model: []const u8 = "local",
     temperature: f32 = 0.7,
     max_tokens: ?u32 = null,
     api_key: ?[]const u8 = null,
+
+    /// Server brain selection. The server uses the HTTP brain
+    /// when the operator pointed at a real endpoint — a brain
+    /// key in the environment (`SANDO_BRAIN_API_KEY`), or a
+    /// `[brain] url` that differs from the local-Ollama default
+    /// — and the local mock brain otherwise. A key alone selects
+    /// HTTP even at the default URL (the key proves the default
+    /// endpoint needs auth); a non-default URL alone selects HTTP
+    /// even without a key (a local unauthenticated endpoint).
+    /// No engine (or neither signal) means the mock, exactly as
+    /// before. The key is read from the environment only, never
+    /// from the config file.
+    pub fn wantsHttp(self: BrainConfig, api_key: ?[]const u8) bool {
+        return api_key != null or !std.mem.eql(u8, self.url, default_brain_url);
+    }
 };
 
 /// Validate brain sampling settings: temperature 0–2 (the
@@ -428,6 +449,9 @@ pub const example_config =
     \\# NOT here: when the endpoint needs one, set
     \\# SANDO_BRAIN_API_KEY in the environment (or a .env file in
     \\# the run directory); the parser rejects api_key in this file.
+    \\# Server brain selection: the server talks to this endpoint
+    \\# when a key is set OR this url differs from the default
+    \\# below; otherwise it answers from the local mock brain.
     \\# OpenAI example (key via the environment only):
     \\#   url = "https://api.openai.com/v1/chat/completions"
     \\#   model = "gpt-4o-mini"
@@ -669,6 +693,21 @@ test "brain and pulse sections default when absent, override when present" {
     try std.testing.expectEqual(@as(?u32, 512), cfg2.brain.max_tokens);
     try std.testing.expectEqualStrings("http://192.168.1.5:9000", cfg2.pulse.url);
     try std.testing.expect(!cfg2.pulse.enabled);
+}
+
+test "brain wantsHttp: key or non-default url selects http, else mock" {
+    const def = BrainConfig{};
+    // Defaults, no key: the mock brain.
+    try std.testing.expect(!def.wantsHttp(null));
+    // A key alone selects HTTP, even at the default URL.
+    try std.testing.expect(def.wantsHttp("some-key"));
+    // A non-default URL alone selects HTTP, even without a key.
+    const remote = BrainConfig{ .url = "http://127.0.0.1:18100/v1/chat/completions" };
+    try std.testing.expect(remote.wantsHttp(null));
+    const openai = BrainConfig{ .url = "https://api.openai.com/v1/chat/completions" };
+    try std.testing.expect(openai.wantsHttp(null));
+    // Both signals at once: still HTTP.
+    try std.testing.expect(openai.wantsHttp("some-key"));
 }
 
 test "brain and pulse reject bad urls and unknown keys" {
