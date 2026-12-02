@@ -44,13 +44,20 @@ const Entry = struct {
 
 pub const SmartCache = struct {
     alloc: std.mem.Allocator,
+    io: std.Io,
     cap_bytes: u64,
     entries: std.ArrayList(Entry) = .empty,
     tick: u64 = 0,
     stats: CacheStats = .{},
+    /// Serializes every method (Fix 2). Borrowed returns (getTts /
+    /// getAsr) are valid only until the next mutating call on this
+    /// cache — do not hold a borrowed slice across a put, and do
+    /// not share the cache across threads while holding one. (Same
+    /// contract as std.StringHashMap.get.)
+    mu: std.Io.Mutex = .init,
 
-    pub fn init(alloc: std.mem.Allocator, cap_bytes: u64) SmartCache {
-        return .{ .alloc = alloc, .cap_bytes = cap_bytes };
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, cap_bytes: u64) SmartCache {
+        return .{ .alloc = alloc, .io = io, .cap_bytes = cap_bytes };
     }
 
     pub fn deinit(self: *SmartCache) void {
@@ -63,7 +70,9 @@ pub const SmartCache = struct {
         self.* = undefined;
     }
 
-    pub fn totalBytes(self: *const SmartCache) u64 {
+    pub fn totalBytes(self: *SmartCache) u64 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         return self.stats.bytes;
     }
 
@@ -131,7 +140,11 @@ pub const SmartCache = struct {
     }
 
     /// Look up cached TTS audio. Returns borrowed audio, or null.
+    /// Borrowed: valid only until the next put/eviction on this
+    /// cache (see the struct doc).
     pub fn getTts(self: *SmartCache, voice: []const u8, language: []const u8, context: []const u8, text: []const u8) !?TtsAudio {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const key = try ttsKey(self.alloc, voice, language, context, text);
         defer self.alloc.free(key);
         self.tick += 1;
@@ -146,6 +159,8 @@ pub const SmartCache = struct {
 
     /// Store TTS audio under the voice/language/context/text key.
     pub fn putTts(self: *SmartCache, voice: []const u8, language: []const u8, context: []const u8, text: []const u8, audio: []const f32, sample_rate: u32, channels: u8) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const key = try ttsKey(self.alloc, voice, language, context, text);
         defer self.alloc.free(key);
         self.tick += 1;
@@ -153,7 +168,11 @@ pub const SmartCache = struct {
     }
 
     /// Look up cached ASR text for audio. Returns a borrowed slice, or null.
+    /// Borrowed: valid only until the next put/eviction on this
+    /// cache (see the struct doc).
     pub fn getAsr(self: *SmartCache, language: []const u8, samples: []const f32) !?[]const u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const key = try asrKey(self.alloc, language, samples);
         defer self.alloc.free(key);
         self.tick += 1;
@@ -168,6 +187,8 @@ pub const SmartCache = struct {
 
     /// Store ASR text for audio under the language/audio-hash key.
     pub fn putAsr(self: *SmartCache, language: []const u8, samples: []const f32, text: []const u8) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const key = try asrKey(self.alloc, language, samples);
         defer self.alloc.free(key);
         self.tick += 1;
@@ -196,7 +217,7 @@ pub fn asrKey(alloc: std.mem.Allocator, language: []const u8, samples: []const f
 
 test "tts cache: hit on same key, miss on different voice/language/context" {
     const alloc = std.testing.allocator;
-    var cache = SmartCache.init(alloc, 1 << 20);
+    var cache = SmartCache.init(alloc, std.testing.io, 1 << 20);
     defer cache.deinit();
     const audio_samples = [_]f32{ 0.1, 0.2, 0.3 };
     try cache.putTts("voice-a", "en", "chat", "hello", &audio_samples, 24000, 1);
@@ -214,7 +235,7 @@ test "tts cache: hit on same key, miss on different voice/language/context" {
 
 test "asr cache keys on audio content, not identity" {
     const alloc = std.testing.allocator;
-    var cache = SmartCache.init(alloc, 1 << 20);
+    var cache = SmartCache.init(alloc, std.testing.io, 1 << 20);
     defer cache.deinit();
     const a = [_]f32{ 0.5, -0.5, 0.25 };
     const b = [_]f32{ 0.5, -0.5, 0.25 }; // same content, different slice
@@ -228,7 +249,7 @@ test "asr cache keys on audio content, not identity" {
 test "lru eviction drops the least recently used entry" {
     const alloc = std.testing.allocator;
     // Cap fits exactly two 12-byte entries (3 floats each).
-    var cache = SmartCache.init(alloc, 24);
+    var cache = SmartCache.init(alloc, std.testing.io, 24);
     defer cache.deinit();
     const one = [_]f32{ 1, 1, 1 };
     const two = [_]f32{ 2, 2, 2 };
@@ -241,4 +262,30 @@ test "lru eviction drops the least recently used entry" {
     try std.testing.expect((try cache.getTts("v", "en", "c", "two")) == null); // evicted
     try std.testing.expect((try cache.getTts("v", "en", "c", "three")) != null);
     try std.testing.expectEqual(@as(u64, 1), cache.stats.evictions);
+}
+
+test "concurrent putTts/getTts from many threads keeps every entry" {
+    const alloc = std.testing.allocator;
+    var cache = SmartCache.init(alloc, std.testing.io, 1 << 20);
+    defer cache.deinit();
+    const N = 8;
+    const M = 100;
+    const Ctx = struct {
+        fn run(c: *SmartCache, tid: usize, n: usize) void {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const key = std.fmt.allocPrint(c.alloc, "t{d}-{d}", .{ tid, i }) catch continue;
+                defer c.alloc.free(key);
+                const samples = [_]f32{ 0.5, -0.5 };
+                // A failed put/get shows up as a short final count.
+                c.putTts("v", "en", "stress", key, &samples, 24000, 1) catch continue;
+                _ = c.getTts("v", "en", "stress", key) catch continue;
+            }
+        }
+    };
+    var threads: [N]std.Thread = undefined;
+    for (&threads, 0..) |*t, tid| t.* = try std.Thread.spawn(.{}, Ctx.run, .{ &cache, tid, M });
+    for (&threads) |*t| t.join();
+    try std.testing.expectEqual(@as(usize, N * M), cache.entries.items.len);
+    try std.testing.expectEqual(@as(u64, N * M), cache.stats.hits + cache.stats.misses);
 }

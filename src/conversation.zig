@@ -902,7 +902,7 @@ test "empty text turn calls no brain" {
 
 test "tts cache hit speaks without any session" {
     const alloc = std.testing.allocator;
-    var smart_cache = cache.SmartCache.init(alloc, 1 << 20);
+    var smart_cache = cache.SmartCache.init(alloc, std.testing.io, 1 << 20);
     defer smart_cache.deinit();
     const samples = [_]f32{ 0.1, 0.2, 0.3 };
     // Pre-populate all three sentences of the mock greeting.

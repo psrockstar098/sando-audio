@@ -51,6 +51,9 @@ pub const ServerOptions = struct {
     max_body_bytes: usize = default_max_body_bytes,
     config_path: []const u8 = engine.default_config_path,
     models_dir: []const u8 = "models",
+    /// Worker threads for the connection pool (Fix 2). 0 = auto:
+    /// min(cpu cores, 4), at least 1.
+    max_workers: usize = 0,
     /// Borrowed (process environment). Null = open dev mode.
     api_key: ?[]const u8 = null,
 };
@@ -68,6 +71,12 @@ const SessionEntry = struct {
     created_ms: i64,
     pulse_sender: pulse.StdHttpSender,
     pulse_client: pulse.PulseClient,
+    /// Serializes asks against this conversation (Fix 2): a
+    /// Conversation is not thread-safe, and two workers must never
+    /// run processText on the same entry at once. Eviction and
+    /// deletion take this lock before deinit, so an entry is never
+    /// destroyed under a running ask.
+    mu: std.Io.Mutex = .init,
 
     fn deinit(self: *SessionEntry, alloc: std.mem.Allocator) void {
         self.conv.deinit();
@@ -132,8 +141,24 @@ pub const Server = struct {
     listener: std.Io.net.Server,
     metrics: oneapi.Metrics,
     sessions: std.StringHashMap(*SessionEntry),
+    /// Guards sessions + session_order (Fix 2). Lock order:
+    /// sessions_mu is taken before a SessionEntry.mu, never the
+    /// other way round; asks take sessions_mu only for the lookup,
+    /// then the entry's mu.
+    sessions_mu: std.Io.Mutex = .init,
     /// Session ids in creation order (oldest first) for eviction.
     session_order: std.ArrayList([]const u8),
+    /// Guards the shared ASR session (Fix 2). Held across
+    /// ensureAsr + run: audio.cpp handles are not thread-safe, so
+    /// two workers must never run the same session at once, and a
+    /// failed run must not drop the session under a running one.
+    asr_mu: std.Io.Mutex = .init,
+    /// Same as asr_mu, for the shared TTS session + reference clip.
+    tts_mu: std.Io.Mutex = .init,
+    /// Pending connections for the worker pool (Fix 2).
+    queue: std.ArrayList(std.Io.net.Stream) = .empty,
+    queue_mu: std.Io.Mutex = .init,
+    queue_cond: std.Io.Condition = .init,
     asr: ?runtime.Session = null,
     asr_failed: bool = false,
     asr_error: []const u8 = "",
@@ -166,7 +191,7 @@ pub const Server = struct {
             .eng = eng,
             .vocab = vocab,
             .listener = listener,
-            .metrics = oneapi.Metrics.init(alloc, models.nowMs(io)),
+            .metrics = oneapi.Metrics.init(alloc, io, models.nowMs(io)),
             .sessions = std.StringHashMap(*SessionEntry).init(alloc),
             .session_order = std.ArrayList([]const u8).empty,
         };
@@ -185,6 +210,9 @@ pub const Server = struct {
         }
         self.sessions.deinit();
         self.session_order.deinit(self.alloc);
+        // Workers have joined by now (run() joins before it
+        // returns); the queue holds only unhandled connections.
+        self.queue.deinit(self.alloc);
         if (self.asr) |*s| s.deinit(self.alloc);
         if (self.tts) |*s| s.deinit(self.alloc);
         if (self.tts_ref_wav) |*w| w.deinit(self.alloc);
@@ -219,9 +247,71 @@ pub const Server = struct {
         }
     }
 
+    /// Worker count for this server: explicit max_workers, else
+    /// min(cpu cores, 4), at least 1.
+    fn resolveWorkers(self: *const Server) usize {
+        if (self.opts.max_workers > 0) return self.opts.max_workers;
+        const cores = std.Thread.getCpuCount() catch 4;
+        return @max(1, @min(cores, 4));
+    }
+
+    /// One pool worker: take connections off the queue and handle
+    /// them. Exits when shutdown is set (run() broadcasts on exit).
+    /// Queued connections left at shutdown are closed by run().
+    fn workerLoop(self: *Server) void {
+        while (true) {
+            self.queue_mu.lockUncancelable(self.io);
+            while (self.queue.items.len == 0 and !self.stop.load(.acquire)) {
+                self.queue_cond.wait(self.io, &self.queue_mu) catch {
+                    self.queue_mu.unlock(self.io);
+                    return;
+                };
+            }
+            if (self.queue.items.len == 0) {
+                // Stopped with nothing queued.
+                self.queue_mu.unlock(self.io);
+                return;
+            }
+            if (self.stop.load(.acquire)) {
+                // Shutdown: leave queued connections for run() to close.
+                self.queue_mu.unlock(self.io);
+                return;
+            }
+            const stream = self.queue.orderedRemove(0);
+            self.queue_mu.unlock(self.io);
+            self.handleConnection(stream) catch {};
+            stream.close(self.io);
+        }
+    }
+
     /// Accept loop. Returns when `shutdown` is called or the
     /// listener dies. One request per connection, then close.
+    /// Connections are handled by a bounded worker pool (Fix 2):
+    /// the accept thread only enqueues, workers do the work, so a
+    /// slow inference no longer blocks health checks. When no
+    /// worker could be spawned, handling falls back to inline (the
+    /// old sequential behavior) rather than refusing connections.
     pub fn run(self: *Server) void {
+        const n = self.resolveWorkers();
+        const workers_alloc = self.alloc.alloc(std.Thread, n) catch null;
+        defer if (workers_alloc) |w| self.alloc.free(w);
+        var empty: [0]std.Thread = .{};
+        const workers = workers_alloc orelse empty[0..];
+        var started: usize = 0;
+        for (workers) |*w| {
+            w.* = std.Thread.spawn(.{}, workerLoop, .{self}) catch break;
+            started += 1;
+        }
+        defer {
+            // Wake idle workers, join them, then close any
+            // connection still queued at shutdown.
+            self.queue_mu.lockUncancelable(self.io);
+            self.queue_cond.broadcast(self.io);
+            self.queue_mu.unlock(self.io);
+            for (workers[0..started]) |*w| w.join();
+            for (self.queue.items) |*s| s.close(self.io);
+            self.queue.clearRetainingCapacity();
+        }
         while (!self.stop.load(.acquire)) {
             const stream = self.listener.accept(self.io) catch |err| {
                 if (err == error.SocketNotListening) break;
@@ -232,8 +322,19 @@ pub const Server = struct {
                 stream.close(self.io);
                 break;
             }
-            self.handleConnection(stream) catch {};
-            stream.close(self.io);
+            if (started == 0) {
+                self.handleConnection(stream) catch {};
+                stream.close(self.io);
+            } else {
+                self.queue_mu.lockUncancelable(self.io);
+                self.queue.append(self.alloc, stream) catch {
+                    self.queue_mu.unlock(self.io);
+                    stream.close(self.io);
+                    continue;
+                };
+                self.queue_cond.signal(self.io);
+                self.queue_mu.unlock(self.io);
+            }
         }
     }
 
@@ -417,7 +518,7 @@ pub const Server = struct {
     }
 
     fn respondError(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, err_code: oneapi.ApiErrorCode, message: []const u8) !void {
-        self.metrics.last_error = err_code.code();
+        self.metrics.setLastError(err_code.code());
         const body = try oneapi.errorJson(alloc, err_code, message);
         return self.respondJson(req, err_code.httpStatus(), body);
     }
@@ -620,15 +721,28 @@ pub const Server = struct {
         // "en" is the legacy code for Liberian English ("en-lr").
         lang_code = language.normalizeCode(lang_code) orelse
             return self.respondError(alloc, req, .bad_request, "unknown language code");
-        // Evict the oldest session when at the cap.
+        // Evict the oldest session when at the cap. Removed from
+        // the map under sessions_mu, then deinit'd under its own
+        // mu — an in-flight ask may still hold it (Fix 2). No
+        // unlock after deinit: deinit poisons the entry (including
+        // mu) and it is destroyed next; the entry is out of the map
+        // and no worker can hold or wait on it (see the acquisition
+        // protocol in handleConversationAsk).
+        var evicted: ?*SessionEntry = null;
+        self.sessions_mu.lockUncancelable(self.io);
         if (self.sessions.count() >= self.opts.max_sessions) {
             if (self.session_order.items.len > 0) {
                 const oldest = self.session_order.orderedRemove(0);
                 if (self.sessions.fetchRemove(oldest)) |kv| {
-                    kv.value.deinit(self.alloc);
-                    self.alloc.destroy(kv.value);
+                    evicted = kv.value;
                 }
             }
+        }
+        self.sessions_mu.unlock(self.io);
+        if (evicted) |e| {
+            e.mu.lockUncancelable(self.io);
+            e.deinit(self.alloc);
+            self.alloc.destroy(e);
         }
         const mock = try self.alloc.create(brain.MockBrain);
         mock.* = .{};
@@ -663,30 +777,49 @@ pub const Server = struct {
         }
         entry.conv.pulse = &entry.pulse_client;
         const id = entry.conv.session.id;
+        self.sessions_mu.lockUncancelable(self.io);
         try self.sessions.put(id, entry);
         try self.session_order.append(self.alloc, id);
+        self.sessions_mu.unlock(self.io);
         const body = try std.fmt.allocPrint(alloc, "{{\"id\":\"{s}\",\"language\":\"{s}\",\"voice\":\"{s}\",\"turns\":0}}", .{ id, lang_code, voice });
         return self.respondJson(req, .created, body);
     }
 
     fn handleConversationsList(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request) !void {
         var list = std.ArrayList(SessionSummaryJson).empty;
+        // sessions_mu is held across the iteration so entries
+        // cannot be evicted under it; each entry's mu is taken
+        // briefly to read its summary (Fix 2).
+        self.sessions_mu.lockUncancelable(self.io);
+        defer self.sessions_mu.unlock(self.io);
         for (self.session_order.items) |id| {
             const entry = self.sessions.get(id) orelse continue;
-            try list.append(alloc, .{
+            entry.mu.lockUncancelable(self.io);
+            const summary = SessionSummaryJson{
                 .id = id,
                 .language = entry.conv.session.language,
                 .voice = entry.conv.session.voice,
                 .turns = entry.conv.session.turnCount(),
-            });
+            };
+            entry.mu.unlock(self.io);
+            try list.append(alloc, summary);
         }
         return self.json(alloc, req, .ok, .{ .sessions = list.items });
     }
 
     fn handleConversationGet(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, id: []const u8) !void {
-        const entry = self.sessions.get(id) orelse
+        // Acquisition protocol (Fix 2): lock sessions_mu, get the
+        // entry, lock its mu, THEN release sessions_mu. The entry
+        // can never be evicted under a worker that holds its mu.
+        self.sessions_mu.lockUncancelable(self.io);
+        const entry = self.sessions.get(id) orelse {
+            self.sessions_mu.unlock(self.io);
             return self.respondError(alloc, req, .session_not_found, "no conversation with that id");
+        };
+        entry.mu.lockUncancelable(self.io);
+        self.sessions_mu.unlock(self.io);
         const body = try self.conversationJson(alloc, entry);
+        entry.mu.unlock(self.io);
         return self.respondJson(req, .ok, body);
     }
 
@@ -702,8 +835,17 @@ pub const Server = struct {
     }
 
     fn handleConversationAsk(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, id: []const u8) !void {
-        const entry = self.sessions.get(id) orelse
+        // Acquisition protocol (Fix 2): see handleConversationGet.
+        // The entry's mu is held across processText, so two asks
+        // for the same conversation serialize.
+        self.sessions_mu.lockUncancelable(self.io);
+        const entry = self.sessions.get(id) orelse {
+            self.sessions_mu.unlock(self.io);
             return self.respondError(alloc, req, .session_not_found, "no conversation with that id");
+        };
+        entry.mu.lockUncancelable(self.io);
+        self.sessions_mu.unlock(self.io);
+        defer entry.mu.unlock(self.io);
         const body = try self.readJsonBody(alloc, req) orelse return self.respondError(alloc, req, .bad_request, "missing or empty JSON body");
         var parsed = oneapi.parseJsonBody(oneapi.AskRequest, alloc, body) orelse
             return self.respondError(alloc, req, .bad_request, "body is not a valid ask request ({\"text\": \"...\"})");
@@ -731,8 +873,11 @@ pub const Server = struct {
     }
 
     fn handleConversationDelete(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, id: []const u8) !void {
-        const kv = self.sessions.fetchRemove(id) orelse
+        self.sessions_mu.lockUncancelable(self.io);
+        const kv = self.sessions.fetchRemove(id) orelse {
+            self.sessions_mu.unlock(self.io);
             return self.respondError(alloc, req, .session_not_found, "no conversation with that id");
+        };
         // Remove from the eviction order too.
         for (self.session_order.items, 0..) |oid, i| {
             if (std.mem.eql(u8, oid, id)) {
@@ -740,6 +885,11 @@ pub const Server = struct {
                 break;
             }
         }
+        self.sessions_mu.unlock(self.io);
+        // Deinit under the entry's mu (see the eviction comment in
+        // handleConversationCreate): an in-flight ask finishes
+        // first, and the entry is already out of the map.
+        kv.value.mu.lockUncancelable(self.io);
         kv.value.deinit(self.alloc);
         self.alloc.destroy(kv.value);
         return self.respondJson(req, .ok, "{\"deleted\":true}");
@@ -791,7 +941,20 @@ pub const Server = struct {
     /// Load the ASR model + session on first use. The failure is
     /// sticky: a model that cannot load will not load on retry, so
     /// the error is recorded once and returned as 503 afterwards.
+    /// Locking wrapper for ensureAsrLocked (tests and one-shot
+    /// callers). Request handlers use ensureAsrLocked directly
+    /// under asr_mu, held across the run.
     fn ensureAsr(self: *Server) !*runtime.Session {
+        self.asr_mu.lockUncancelable(self.io);
+        defer self.asr_mu.unlock(self.io);
+        return self.ensureAsrLocked();
+    }
+
+    /// Create (once) and return the shared ASR session. Caller
+    /// holds asr_mu: the check, the load, and the store must be
+    /// atomic, and the session must not be dropped under a running
+    /// inference (Fix 2).
+    fn ensureAsrLocked(self: *Server) !*runtime.Session {
         if (self.asr) |*s| return s;
         if (self.asr_failed) return error.AsrUnavailable;
         if (self.eng == null) {
@@ -825,26 +988,36 @@ pub const Server = struct {
 
     /// Drop the cached ASR session so the next request recreates a
     /// fresh one. The loaded model stays loaded — only the session
-    /// goes (Fix 8).
-    fn dropAsrSession(self: *Server) void {
+    /// goes (Fix 8). Caller holds asr_mu, or no worker can run
+    /// (deinit).
+    fn dropAsrSessionLocked(self: *Server) void {
         if (self.asr) |*s| s.deinit(self.alloc);
         self.asr = null;
     }
 
-    /// Drop the cached TTS session (same as dropAsrSession). The
-    /// decoded reference clip is independent of the session and
-    /// stays cached.
-    fn dropTtsSession(self: *Server) void {
+    /// Drop the cached TTS session (same as dropAsrSessionLocked).
+    /// The decoded reference clip is independent of the session and
+    /// stays cached. Caller holds tts_mu, or no worker can run.
+    fn dropTtsSessionLocked(self: *Server) void {
         if (self.tts) |*s| s.deinit(self.alloc);
         self.tts = null;
     }
 
-    /// TTS twin of ensureAsr: the model, its session, and the decoded
+    /// Locking wrapper for ensureTtsLocked (tests and one-shot
+    /// callers). Request handlers use ensureTtsLocked directly
+    /// under tts_mu, held across the run.
+    fn ensureTts(self: *Server) !*runtime.Session {
+        self.tts_mu.lockUncancelable(self.io);
+        defer self.tts_mu.unlock(self.io);
+        return self.ensureTtsLocked();
+    }
+
+    /// TTS twin of ensureAsrLocked: the model, its session, and the decoded
     /// speaker reference clip are loaded once and kept alive across
     /// requests. Before this, handleInferTts re-loaded the 1.9 GB
     /// model, created a session, and re-read the reference WAV on
-    /// every single request.
-    fn ensureTts(self: *Server) !*runtime.Session {
+    /// every single request. Caller holds tts_mu (Fix 2).
+    fn ensureTtsLocked(self: *Server) !*runtime.Session {
         if (self.tts) |*s| return s;
         if (self.tts_failed) return error.TtsUnavailable;
         if (self.eng == null) {
@@ -893,9 +1066,22 @@ pub const Server = struct {
         defer wav.deinit(alloc);
         const lang = queryValue(raw_target, "language") orelse "en";
         const started_ms = models.nowMs(self.io);
-        const asr = self.ensureAsr() catch {
+        // asr_mu is held across ensure + run (Fix 2): the session
+        // is not thread-safe, and a failed run must not drop it
+        // under another worker's run. The lock is released before
+        // the response is written.
+        self.asr_mu.lockUncancelable(self.io);
+        const asr = self.ensureAsrLocked() catch {
+            self.asr_mu.unlock(self.io);
             const msg = try std.fmt.allocPrint(alloc, "ASR unavailable: {s}", .{self.asr_error});
             return self.respondError(alloc, req, .asr_unavailable, msg);
+        };
+        // The family name borrows from the C++ session object, so
+        // it is copied under the lock: another worker may drop the
+        // session after unlock, and the response below runs after.
+        const family = alloc.dupe(u8, asr.family()) catch |err| {
+            self.asr_mu.unlock(self.io);
+            return err;
         };
         const request = runtime.Request{
             .task = .asr,
@@ -908,9 +1094,11 @@ pub const Server = struct {
         var resp = asr.run(self.io, alloc, request) catch |err| {
             // A failed run may leave the session in bad state: drop
             // it so the next request recreates a fresh one (Fix 8).
-            self.dropAsrSession();
+            self.dropAsrSessionLocked();
+            self.asr_mu.unlock(self.io);
             return self.respondError(alloc, req, .internal, @errorName(err));
         };
+        self.asr_mu.unlock(self.io);
         defer resp.deinit();
         const text = resp.text() catch |err|
             return self.respondError(alloc, req, .internal, @errorName(err));
@@ -918,7 +1106,7 @@ pub const Server = struct {
         self.metrics.recordAsrLatency(latency_ms);
         return self.json(alloc, req, .ok, .{
             .task = "asr",
-            .model = asr.family(),
+            .model = family,
             .text = text.text,
             .language = text.language,
             .latency_ms = latency_ms,
@@ -997,16 +1185,23 @@ pub const Server = struct {
             .unknown => {},
             .fits => {},
         }
+        // tts_mu is held across load + ensure + run (Fix 2): the
+        // session and the reference clip are shared, and audio.cpp
+        // handles are not thread-safe. Released before the WAV is
+        // written back (the response owns its audio by then).
+        self.tts_mu.lockUncancelable(self.io);
         eng.loadModelsForTask(.tts) catch |err| {
             // A failed model load is permanent (Fix 8): the file
             // will not appear mid-run. The message still names the
             // model, as before.
             self.tts_failed = true;
             self.tts_error = @errorName(err);
+            self.tts_mu.unlock(self.io);
             const msg = try std.fmt.allocPrint(alloc, "cannot load tts model {s} ({t})", .{ tts_model.name, err });
             return self.respondError(alloc, req, .tts_unavailable, msg);
         };
-        const tts_session = self.ensureTts() catch {
+        const tts_session = self.ensureTtsLocked() catch {
+            self.tts_mu.unlock(self.io);
             const msg = try std.fmt.allocPrint(alloc, "TTS unavailable: {s}", .{self.tts_error});
             return self.respondError(alloc, req, .tts_unavailable, msg);
         };
@@ -1025,10 +1220,12 @@ pub const Server = struct {
         var resp = tts_session.run(self.io, alloc, request) catch |err| {
             // A failed run may leave the session in bad state: drop
             // it so the next request recreates a fresh one (Fix 8).
-            self.dropTtsSession();
+            self.dropTtsSessionLocked();
+            self.tts_mu.unlock(self.io);
             const msg = try std.fmt.allocPrint(alloc, "tts inference failed ({t})", .{err});
             return self.respondError(alloc, req, .tts_unavailable, msg);
         };
+        self.tts_mu.unlock(self.io);
         defer resp.deinit();
         const a = resp.audio() catch |err| {
             const msg = try std.fmt.allocPrint(alloc, "tts produced no audio ({t})", .{err});
@@ -1045,16 +1242,24 @@ pub const Server = struct {
     fn handleMetrics(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request) !void {
         const now_ms = models.nowMs(self.io);
         var lat_buf: [64]f64 = undefined;
-        const pct = self.metrics.asrPercentiles(&lat_buf);
+        // Hold the metrics lock across the whole render (Fix 2):
+        // counts, totals, and percentiles must describe the same
+        // moment, not a torn mix of two.
+        self.metrics.lock();
+        defer self.metrics.unlock();
+        const pct = self.metrics.asrPercentilesLocked(&lat_buf);
         var routes = std.ArrayList(RouteCountJson).empty;
         var it = self.metrics.counts.iterator();
         while (it.next()) |kv| {
             try routes.append(alloc, .{ .route = kv.key_ptr.*, .count = kv.value_ptr.* });
         }
+        self.sessions_mu.lockUncancelable(self.io);
+        const session_count = self.sessions.count();
+        self.sessions_mu.unlock(self.io);
         return self.json(alloc, req, .ok, .{
             .uptime_ms = self.metrics.uptimeMs(now_ms),
             .total_requests = self.metrics.total_requests,
-            .sessions = self.sessions.count(),
+            .sessions = session_count,
             .asr = .{
                 .count = self.metrics.asr_latency_count,
                 .p50_ms = if (pct) |p| p.p50 else null,
@@ -1178,6 +1383,18 @@ fn testRequestRetry(alloc: std.mem.Allocator, io: std.Io, port: u16, request: []
         };
     }
     return error.ConnectionRefused;
+}
+
+/// Pull the `total_requests` number out of a /v1/metrics body.
+/// Null when the body does not carry it.
+fn totalRequestsIn(body: []const u8) ?u64 {
+    const key = "\"total_requests\":";
+    const at = std.mem.indexOf(u8, body, key) orelse return null;
+    const rest = body[at + key.len ..];
+    var end: usize = 0;
+    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
+    if (end == 0) return null;
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
 }
 
 fn runServerThread(s: *Server) void {
@@ -1507,6 +1724,103 @@ test "integration: malformed wav is 400, then a valid asr request still works" {
         defer alloc.free(r.body);
         try std.testing.expectEqual(@as(u16, 200), r.status);
     }
+}
+
+test "integration: health answers immediately while an asr request runs" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const model_path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, model_path, .{}) catch return error.SkipZigTest;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // One thread posts a ~1 s ASR request; the main thread polls
+    // /v1/metrics until the server has received it, then health
+    // must answer while inference is still running.
+    var asr_done = std.atomic.Value(bool).init(false);
+    var asr_status = std.atomic.Value(u16).init(0);
+    const AsrCtx = struct {
+        fn run(p: u16, done: *std.atomic.Value(bool), status: *std.atomic.Value(u16)) void {
+            const a = std.testing.allocator;
+            const i = std.testing.io;
+            const wav = std.Io.Dir.cwd().readFileAlloc(i, "assets/voices/demo-voice.wav", a, .limited(1 << 20)) catch {
+                done.store(true, .release);
+                return;
+            };
+            defer a.free(wav);
+            const header = std.fmt.allocPrint(a, "POST /v1/infer?task=asr HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{wav.len}) catch {
+                done.store(true, .release);
+                return;
+            };
+            defer a.free(header);
+            const req = a.alloc(u8, header.len + wav.len) catch {
+                done.store(true, .release);
+                return;
+            };
+            defer a.free(req);
+            @memcpy(req[0..header.len], header);
+            @memcpy(req[header.len..], wav);
+            const r = testRequestRetry(a, i, p, req) catch {
+                done.store(true, .release);
+                return;
+            };
+            defer a.free(r.body);
+            status.store(r.status, .release);
+            done.store(true, .release);
+        }
+    };
+    const asr_thread = try std.Thread.spawn(.{}, AsrCtx.run, .{ port, &asr_done, &asr_status });
+    defer asr_thread.join();
+
+    var seen: bool = false;
+    var tries: usize = 0;
+    while (tries < 500 and !seen) : (tries += 1) {
+        const r = testRequestRetry(alloc, io, port, "GET /v1/metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") catch {
+            try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+            continue;
+        };
+        defer alloc.free(r.body);
+        if (totalRequestsIn(r.body)) |n| {
+            // 1 = the ASR request, plus this metrics poll itself.
+            if (n >= 2) seen = true;
+        }
+        if (!seen) try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(seen);
+    {
+        const r = try testRequestRetry(alloc, io, port, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        // Health answered while the ASR request is still running.
+        try std.testing.expect(!asr_done.load(.acquire));
+    }
+    // The ASR request itself must still complete successfully.
+    tries = 0;
+    while (!asr_done.load(.acquire) and tries < 1000) : (tries += 1) {
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(asr_done.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 200), asr_status.load(.acquire));
 }
 
 test "ensureAsr and ensureTts load failures are sticky" {

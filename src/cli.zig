@@ -949,7 +949,7 @@ fn cmdRun(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: RunOp
 
     // The SmartCache is in-process only (64 MiB). A hit skips
     // inference entirely.
-    var smart_cache = cache.SmartCache.init(alloc, 64 << 20);
+    var smart_cache = cache.SmartCache.init(alloc, io, 64 << 20);
     defer smart_cache.deinit();
 
     switch (task_kind) {
@@ -1126,7 +1126,7 @@ fn cmdStream(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: St
     };
     defer wav.deinit(alloc);
 
-    var smart_cache = cache.SmartCache.init(alloc, 64 << 20);
+    var smart_cache = cache.SmartCache.init(alloc, io, 64 << 20);
     defer smart_cache.deinit();
     if (opts.cache) {
         const lang = model.language orelse "en";
@@ -1525,7 +1525,7 @@ fn cmdConverse(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: 
         try out.print("pulse: disabled\n", .{});
     }
 
-    var smart_cache = cache.SmartCache.init(alloc, 64 << 20);
+    var smart_cache = cache.SmartCache.init(alloc, io, 64 << 20);
     defer smart_cache.deinit();
 
     var interrupt_wav: ?audio.WavData = null;

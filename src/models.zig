@@ -32,14 +32,24 @@ pub const RegistryError = error{
 
 pub const ModelRegistry = struct {
     alloc: std.mem.Allocator,
+    io: std.Io,
     arena: std.heap.ArenaAllocator,
     records: std.StringHashMap(*ModelRecord),
     max_models: usize,
     max_bytes: u64,
+    /// Serializes every method (Fix 2). Records live in the arena
+    /// and are never freed individually, so a *ModelRecord returned
+    /// by lookup stays valid memory — but its `loaded` /
+    /// `last_used_ms` fields may change under the caller; read them
+    /// only through a locked accessor (isLoaded) or while holding
+    /// the lock, and treat a lookup result as a snapshot, not a
+    /// live guarantee.
+    mu: std.Io.Mutex = .init,
 
-    pub fn init(alloc: std.mem.Allocator, max_models: usize, max_bytes: u64) ModelRegistry {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, max_models: usize, max_bytes: u64) ModelRegistry {
         return .{
             .alloc = alloc,
+            .io = io,
             .arena = std.heap.ArenaAllocator.init(alloc),
             .records = std.StringHashMap(*ModelRecord).init(alloc),
             .max_models = max_models,
@@ -53,18 +63,40 @@ pub const ModelRegistry = struct {
         self.* = undefined;
     }
 
-    pub fn count(self: *const ModelRegistry) usize {
+    pub fn count(self: *ModelRegistry) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.countLocked();
+    }
+
+    fn countLocked(self: *const ModelRegistry) usize {
         return self.records.count();
     }
 
-    pub fn totalBytes(self: *const ModelRegistry) u64 {
+    pub fn totalBytes(self: *ModelRegistry) u64 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.totalBytesLocked();
+    }
+
+    fn totalBytesLocked(self: *const ModelRegistry) u64 {
         var total: u64 = 0;
         var it = self.records.valueIterator();
         while (it.next()) |r| total += r.*.size_bytes;
         return total;
     }
 
+    /// Whether the named model is loaded. Read under the lock (Fix 2).
+    pub fn isLoaded(self: *ModelRegistry, name: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const rec = self.records.get(name) orelse return false;
+        return rec.loaded;
+    }
+
     pub fn lookup(self: *ModelRegistry, name: []const u8) ?*ModelRecord {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         return self.records.get(name);
     }
 
@@ -79,12 +111,14 @@ pub const ModelRegistry = struct {
         path: []const u8,
         size_bytes: u64,
     ) !*ModelRecord {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         if (self.records.get(name)) |existing| {
             existing.size_bytes = size_bytes;
             return existing;
         }
-        while (self.count() >= self.max_models or
-            self.totalBytes() + size_bytes > self.max_bytes)
+        while (self.countLocked() >= self.max_models or
+            self.totalBytesLocked() + size_bytes > self.max_bytes)
         {
             // evictOne only ever fails with RegistryFull.
             self.evictOne() catch return error.RegistryFull;
@@ -106,18 +140,24 @@ pub const ModelRegistry = struct {
     /// Remove a record. Refuses while the model is loaded — unload via
     /// the runtime first.
     pub fn remove(self: *ModelRegistry, name: []const u8) RegistryError!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const rec = self.records.get(name) orelse return error.ModelNotFound;
         if (rec.loaded) return error.ModelLoaded;
         _ = self.records.remove(name);
     }
 
     pub fn markLoaded(self: *ModelRegistry, name: []const u8, loaded: bool) RegistryError!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const rec = self.records.get(name) orelse return error.ModelNotFound;
         rec.loaded = loaded;
     }
 
     /// Record a use at wall-clock time `now_ms` (milliseconds since epoch).
     pub fn markUsed(self: *ModelRegistry, name: []const u8, now_ms: i64) RegistryError!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const rec = self.records.get(name) orelse return error.ModelNotFound;
         rec.last_used_ms = now_ms;
     }
@@ -163,7 +203,7 @@ pub fn fileSize(io: std.Io, path: []const u8) !u64 {
 
 test "register, lookup, totals" {
     const alloc = std.testing.allocator;
-    var reg = ModelRegistry.init(alloc, 10, 1 << 30);
+    var reg = ModelRegistry.init(alloc, std.testing.io, 10, 1 << 30);
     defer reg.deinit();
     _ = try reg.register("tts", .tts, "models/tts.gguf", 600_000_000);
     _ = try reg.register("stt", .stt, "models/stt.gguf", 400_000_000);
@@ -181,7 +221,7 @@ test "register, lookup, totals" {
 
 test "LRU eviction removes the least recently used unloaded model" {
     const alloc = std.testing.allocator;
-    var reg = ModelRegistry.init(alloc, 2, 1 << 30);
+    var reg = ModelRegistry.init(alloc, std.testing.io, 2, 1 << 30);
     defer reg.deinit();
     _ = try reg.register("a", .tts, "a.gguf", 100);
     _ = try reg.register("b", .stt, "b.gguf", 100);
@@ -196,7 +236,7 @@ test "LRU eviction removes the least recently used unloaded model" {
 
 test "eviction refuses when every model is loaded" {
     const alloc = std.testing.allocator;
-    var reg = ModelRegistry.init(alloc, 1, 1 << 30);
+    var reg = ModelRegistry.init(alloc, std.testing.io, 1, 1 << 30);
     defer reg.deinit();
     _ = try reg.register("a", .tts, "a.gguf", 100);
     try reg.markLoaded("a", true);
@@ -205,6 +245,32 @@ test "eviction refuses when every model is loaded" {
     try reg.markLoaded("a", false);
     try reg.remove("a");
     try std.testing.expectEqual(@as(usize, 0), reg.count());
+}
+
+test "concurrent register/lookup from many threads keeps every record" {
+    const alloc = std.testing.allocator;
+    var reg = ModelRegistry.init(alloc, std.testing.io, 1000, 1 << 30);
+    defer reg.deinit();
+    const N = 8;
+    const M = 100;
+    const Ctx = struct {
+        fn run(r: *ModelRegistry, tid: usize, n: usize) void {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                var name_buf: [32]u8 = undefined;
+                const name = std.fmt.bufPrint(&name_buf, "m{d}-{d}", .{ tid, i }) catch continue;
+                var path_buf: [48]u8 = undefined;
+                const path = std.fmt.bufPrint(&path_buf, "models/m{d}-{d}.gguf", .{ tid, i }) catch continue;
+                // A failed register shows up as a short final count.
+                _ = r.register(name, .stt, path, 100) catch continue;
+                _ = r.lookup(name);
+            }
+        }
+    };
+    var threads: [N]std.Thread = undefined;
+    for (&threads, 0..) |*t, tid| t.* = try std.Thread.spawn(.{}, Ctx.run, .{ &reg, tid, M });
+    for (&threads) |*t| t.join();
+    try std.testing.expectEqual(@as(usize, N * M), reg.count());
 }
 
 test "fileSize reads a real file" {
@@ -280,9 +346,7 @@ pub fn installModel(
     if (!std.mem.eql(u8, ext, ".gguf") and !std.mem.eql(u8, ext, ".onnx")) return error.InvalidExtension;
     if (std.mem.eql(u8, ext, ".onnx") and kind != .vad) return error.ModelKindMismatch;
     if (std.mem.eql(u8, ext, ".gguf") and kind == .vad) return error.ModelKindMismatch;
-    if (registry.lookup(name)) |existing| {
-        if (existing.loaded) return error.ModelLoaded;
-    }
+    if (registry.isLoaded(name)) return error.ModelLoaded;
     const size = try fileSize(io, src_path);
     const base = std.Io.Dir.path.basename(src_path);
     const dest_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ models_dir, base });
@@ -383,7 +447,7 @@ test "install + remove round-trip from a local file" {
         try w.interface.flush();
     }
     defer std.Io.Dir.cwd().deleteFile(io, src_path) catch {};
-    var reg = ModelRegistry.init(alloc, 10, 1 << 30);
+    var reg = ModelRegistry.init(alloc, std.testing.io, 10, 1 << 30);
     defer reg.deinit();
     const rec = try installModel(alloc, io, &reg, src_path, "test-model", .stt, dir);
     try std.testing.expectEqualStrings("test-model", rec.name);
@@ -426,7 +490,7 @@ test "install a file larger than the 64 KiB copy buffer (aliasing regression)" {
         try w.interface.flush();
     }
     defer std.Io.Dir.cwd().deleteFile(io, src_path) catch {};
-    var reg = ModelRegistry.init(alloc, 10, 1 << 30);
+    var reg = ModelRegistry.init(alloc, std.testing.io, 10, 1 << 30);
     defer reg.deinit();
     const rec = try installModel(alloc, io, &reg, src_path, "big-model", .stt, dir);
     try std.testing.expectEqual(@as(u64, 200 * 1024), rec.size_bytes);

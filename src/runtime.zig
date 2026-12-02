@@ -111,6 +111,13 @@ pub const Session = struct {
     task: TaskKind,
     mode: StreamMode,
     backend_name_z: ?[:0]const u8 = null,
+    /// Inference threads granted at creation (Engine's fair-share
+    /// budget, Fix 2). Observable so tests can prove the budget.
+    threads: i32 = 1,
+    /// Runtime that created this session, for the liveness count
+    /// (Fix 2). Released in deinit; the runtime outlives the
+    /// session, as with the model it borrows.
+    owner: ?*Runtime = null,
 
     pub fn create(
         alloc: std.mem.Allocator,
@@ -146,6 +153,9 @@ pub const Session = struct {
     pub fn deinit(self: *Session, alloc: std.mem.Allocator) void {
         self.inner.deinit();
         if (self.backend_name_z) |z| alloc.free(z);
+        // Release the liveness count (Fix 2). The runtime outlives
+        // the session, so the pointer is valid here.
+        if (self.owner) |rt| rt.releaseSession();
         self.* = undefined;
     }
 
@@ -240,6 +250,10 @@ pub const Runtime = struct {
     /// Successful model loads. Reuse (Engine.loadModel skipping an
     /// already-loaded model) never increments this.
     loads: u64 = 0,
+    /// Live sessions (Fix 2): incremented in createSession,
+    /// released in Session.deinit. Engine reads it to size the
+    /// per-session thread budget.
+    sessions_alive: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io) !Runtime {
         var rt = Runtime{
@@ -335,7 +349,28 @@ pub const Runtime = struct {
         threads: i32,
     ) !Session {
         const m = self.model(model_name) orelse return error.ModelNotLoaded;
-        return Session.create(self.alloc, m, task, mode, backend_name, device, threads);
+        _ = self.sessions_alive.fetchAdd(1, .acq_rel);
+        errdefer _ = self.sessions_alive.fetchSub(1, .acq_rel);
+        var s = try Session.create(self.alloc, m, task, mode, backend_name, device, threads);
+        s.threads = threads;
+        s.owner = self;
+        return s;
+    }
+
+    /// Live session count (Fix 2).
+    pub fn sessionsAlive(self: *const Runtime) usize {
+        return self.sessions_alive.load(.acquire);
+    }
+
+    /// Release one live session (Fix 2), called from
+    /// Session.deinit. Saturating: never goes below zero.
+    fn releaseSession(self: *Runtime) void {
+        var cur = self.sessions_alive.load(.acquire);
+        while (cur > 0) {
+            if (self.sessions_alive.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire)) |next| {
+                cur = next;
+            } else break;
+        }
     }
 };
 

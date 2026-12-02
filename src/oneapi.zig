@@ -179,9 +179,9 @@ pub const FitCheck = union(enum) {
 };
 
 /// Server metrics: uptime, total requests, per-endpoint counts, and
-/// ASR latency samples (last 64, p50/p95 computed on demand). The
-/// server is single-threaded (sequential accept loop), so plain
-/// fields are safe — no atomics needed.
+/// ASR latency samples (last 64, p50/p95 computed on demand).
+/// Thread-safe (Fix 2): every method takes `mu`; handleMetrics
+/// holds it across the whole render (see lock/unlock).
 pub const Metrics = struct {
     started_ms: i64,
     total_requests: u64 = 0,
@@ -195,12 +195,15 @@ pub const Metrics = struct {
     /// Last error code seen (for the metrics page), if any.
     last_error: ?[]const u8 = null,
     alloc: std.mem.Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
 
-    pub fn init(alloc: std.mem.Allocator, now_ms: i64) Metrics {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, now_ms: i64) Metrics {
         return .{
             .started_ms = now_ms,
             .counts = std.StringHashMap(u64).init(alloc),
             .alloc = alloc,
+            .io = io,
         };
     }
 
@@ -209,7 +212,18 @@ pub const Metrics = struct {
         self.* = undefined;
     }
 
+    /// Hold the lock across a multi-field read (handleMetrics).
+    pub fn lock(self: *Metrics) void {
+        self.mu.lockUncancelable(self.io);
+    }
+
+    pub fn unlock(self: *Metrics) void {
+        self.mu.unlock(self.io);
+    }
+
     pub fn record(self: *Metrics, route: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         self.total_requests += 1;
         const entry = self.counts.getOrPut(route) catch return;
         if (!entry.found_existing) {
@@ -219,9 +233,19 @@ pub const Metrics = struct {
     }
 
     pub fn recordAsrLatency(self: *Metrics, ms: f64) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         self.asr_latencies_ms[self.asr_latency_next] = ms;
         self.asr_latency_next = (self.asr_latency_next + 1) % self.asr_latencies_ms.len;
         if (self.asr_latency_count < self.asr_latencies_ms.len) self.asr_latency_count += 1;
+    }
+
+    /// Record the last error code seen. (Fix 2: the server used to
+    /// write `metrics.last_error` directly from request handlers.)
+    pub fn setLastError(self: *Metrics, code: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.last_error = code;
     }
 
     fn sortedLatencies(self: *const Metrics, buf: []f64) []f64 {
@@ -238,7 +262,16 @@ pub const Metrics = struct {
 
     /// p50/p95 of the ASR latencies seen so far. Null when no ASR
     /// inference has run yet.
-    pub fn asrPercentiles(self: *const Metrics, buf: []f64) ?struct { p50: f64, p95: f64 } {
+    pub const AsrPercentiles = struct { p50: f64, p95: f64 };
+
+    pub fn asrPercentiles(self: *Metrics, buf: []f64) ?AsrPercentiles {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.asrPercentilesLocked(buf);
+    }
+
+    /// asrPercentiles with `mu` already held (handleMetrics).
+    pub fn asrPercentilesLocked(self: *const Metrics, buf: []f64) ?AsrPercentiles {
         if (self.asr_latency_count == 0) return null;
         const sorted = self.sortedLatencies(buf);
         const p50 = sorted[(sorted.len - 1) / 2];
@@ -318,7 +351,7 @@ test "checkAuth: bearer compare" {
 
 test "metrics percentiles over a known set" {
     const alloc = std.testing.allocator;
-    var m = Metrics.init(alloc, 0);
+    var m = Metrics.init(alloc, std.testing.io, 0);
     defer m.deinit();
     // 10 samples: 10..100 ms.
     var i: usize = 0;
@@ -337,10 +370,38 @@ test "metrics percentiles over a known set" {
 
 test "metrics percentiles empty" {
     const alloc = std.testing.allocator;
-    var m = Metrics.init(alloc, 0);
+    var m = Metrics.init(alloc, std.testing.io, 0);
     defer m.deinit();
     var buf: [64]f64 = undefined;
     try std.testing.expect(m.asrPercentiles(&buf) == null);
+}
+
+test "metrics record concurrently from many threads without losing counts" {
+    const alloc = std.testing.allocator;
+    var m = Metrics.init(alloc, std.testing.io, 0);
+    defer m.deinit();
+    const N = 8;
+    const M = 1000;
+    const Ctx = struct {
+        fn run(mm: *Metrics, n: usize) void {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                mm.record("GET /v1/health");
+                mm.recordAsrLatency(1.5);
+            }
+        }
+    };
+    var threads: [N]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Ctx.run, .{ &m, M });
+    for (&threads) |*t| t.join();
+    try std.testing.expectEqual(@as(u64, N * M), m.total_requests);
+    try std.testing.expectEqual(@as(u64, N * M), m.counts.get("GET /v1/health").?);
+    // The latency ring holds the last 64 samples, all 1.5 ms.
+    try std.testing.expectEqual(@as(usize, 64), m.asr_latency_count);
+    var buf: [64]f64 = undefined;
+    const p = m.asrPercentiles(&buf).?;
+    try std.testing.expectEqual(@as(f64, 1.5), p.p50);
+    try std.testing.expectEqual(@as(f64, 1.5), p.p95);
 }
 
 test "parseJsonBody ignores unknown fields, rejects garbage" {

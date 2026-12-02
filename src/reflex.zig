@@ -128,7 +128,7 @@ test "turn-end probability: punctuation and stability boost" {
 
 test "speculative planner prepares cache hits and cancels on barge-in" {
     const alloc = std.testing.allocator;
-    var tts_cache = cache.SmartCache.init(alloc, 1 << 20);
+    var tts_cache = cache.SmartCache.init(alloc, std.testing.io, 1 << 20);
     defer tts_cache.deinit();
     const samples = [_]f32{ 0.1, 0.2 };
     try tts_cache.putTts("v", "en", "chat", "yes, go ahead", &samples, 24000, 1);
@@ -144,7 +144,7 @@ test "speculative planner prepares cache hits and cancels on barge-in" {
 
 test "fastest-viable picks the smallest loaded model of the kind" {
     const alloc = std.testing.allocator;
-    var registry = models.ModelRegistry.init(alloc, 8, 1 << 34);
+    var registry = models.ModelRegistry.init(alloc, std.testing.io, 8, 1 << 34);
     defer registry.deinit();
     _ = try registry.register("big-tts", .tts, "models/big.gguf", 2_000_000_000);
     _ = try registry.register("small-tts", .tts, "models/small.gguf", 300_000_000);

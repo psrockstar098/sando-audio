@@ -41,7 +41,15 @@ pub const Engine = struct {
     output_ring: memory.RingBuffer(*memory.Frame),
     arena: memory.AudioArena,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Serializes runtime access (Fix 2): model loads and session
+    /// creation touch Runtime.models, which is not thread-safe.
+    /// Lock order: this mutex is taken before the registry's own
+    /// mutex (loadModel locks rt_mu, then registry methods lock
+    /// theirs); never the other way round.
+    rt_mu: std.Io.Mutex = .init,
     /// Name of the model that most recently failed to load, if any.
+    /// Written only under rt_mu; read only from single-threaded
+    /// callers (CLI, tests) — the server never reads it.
     last_error_model: ?[]const u8 = null,
 
     /// `cfg` is moved into the engine — the caller must not use it after.
@@ -69,7 +77,7 @@ pub const Engine = struct {
         var rt = try runtime.Runtime.init(alloc, io);
         errdefer rt.deinit();
 
-        var registry = models.ModelRegistry.init(alloc, 16, 4 << 30);
+        var registry = models.ModelRegistry.init(alloc, io, 16, 4 << 30);
         errdefer registry.deinit();
 
         var plugins = plugin.PluginManager.init(alloc);
@@ -156,8 +164,10 @@ pub const Engine = struct {
     /// the runtime. Stops at the first failure and records the model
     /// name in `last_error_model`. No weights are ever downloaded.
     pub fn loadConfigModels(self: *Engine) !void {
+        self.rt_mu.lockUncancelable(self.io);
+        defer self.rt_mu.unlock(self.io);
         for (self.cfg.models) |m| {
-            self.loadModel(m.name, m.kind, m.file) catch |err| {
+            self.loadModelLocked(m.name, m.kind, m.file) catch |err| {
                 self.last_error_model = m.name;
                 return err;
             };
@@ -169,9 +179,11 @@ pub const Engine = struct {
     /// the TTS model file is absent. Failures in the requested kind
     /// still fail and record `last_error_model`.
     pub fn loadModelsOfKind(self: *Engine, kind: config.ModelKind) !void {
+        self.rt_mu.lockUncancelable(self.io);
+        defer self.rt_mu.unlock(self.io);
         for (self.cfg.models) |m| {
             if (m.kind != kind) continue;
-            self.loadModel(m.name, m.kind, m.file) catch |err| {
+            self.loadModelLocked(m.name, m.kind, m.file) catch |err| {
                 self.last_error_model = m.name;
                 return err;
             };
@@ -198,6 +210,18 @@ pub const Engine = struct {
     /// every TTS request re-loaded the 1.9 GB GGUF (fetchPut +
     /// deinit of the old model) on top of creating a new session.
     pub fn loadModel(
+        self: *Engine,
+        name: []const u8,
+        kind: config.ModelKind,
+        path: []const u8,
+    ) !void {
+        self.rt_mu.lockUncancelable(self.io);
+        defer self.rt_mu.unlock(self.io);
+        return self.loadModelLocked(name, kind, path);
+    }
+
+    /// loadModel with rt_mu already held (Fix 2).
+    fn loadModelLocked(
         self: *Engine,
         name: []const u8,
         kind: config.ModelKind,
@@ -230,15 +254,24 @@ pub const Engine = struct {
         try self.registry.touch(self.io, name);
     }
 
-    /// Create a session for a loaded model. Threads default to the CPU
-    /// core count; the backend is the engine's selected backend.
+    /// Create a session for a loaded model. Threads come from the
+    /// inference budget (Fix 2): live sessions split
+    /// min(cpu cores, 8) fairly, so N concurrent sessions do not
+    /// each take min(cores, 8) threads and oversubscribe the CPU.
+    /// Floor of 1 thread per session. The backend is the engine's
+    /// selected backend.
     pub fn createSession(
         self: *Engine,
         model_name: []const u8,
         task: runtime.TaskKind,
         mode: runtime.StreamMode,
     ) !runtime.Session {
-        const threads: i32 = @intCast(@min(self.cpu.cores, 8));
+        const alive = self.rt.sessionsAlive();
+        const budget: i32 = @intCast(@min(@max(1, self.cpu.cores), 8));
+        const share = @divTrunc(budget, @as(i32, @intCast(alive + 1)));
+        const threads: i32 = @max(1, share);
+        self.rt_mu.lockUncancelable(self.io);
+        defer self.rt_mu.unlock(self.io);
         return self.rt.createSession(
             model_name,
             task,
@@ -412,6 +445,48 @@ test "loadModel reuses an already-loaded model instead of reloading it" {
     try std.testing.expectEqual(@as(u64, 1), engine.rt.loads);
     try std.testing.expect(engine.rt.model("moonshine-small") != null);
     try std.testing.expect(engine.registry.lookup("moonshine-small").?.last_used_ms >= used_before);
+}
+
+test "createSession splits the inference thread budget across live sessions" {
+    const alloc = std.testing.allocator;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\
+    );
+    var engine = try Engine.init(alloc, std.testing.io, cfg);
+    defer engine.deinit();
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    _ = models.fileSize(std.testing.io, path) catch return error.SkipZigTest;
+    try engine.loadModel("moonshine-small", .stt, path);
+    // First session gets the whole budget.
+    var s1 = try engine.createSession("moonshine-small", .asr, .offline);
+    defer s1.deinit(alloc);
+    try std.testing.expectEqual(@as(i32, @intCast(@min(engine.cpu.cores, 8))), s1.threads);
+    try std.testing.expectEqual(@as(usize, 1), engine.rt.sessionsAlive());
+    // A second live session gets a smaller fair share. No defer
+    // here: it is deinit'd explicitly below to prove release.
+    var s2 = try engine.createSession("moonshine-small", .asr, .offline);
+    try std.testing.expect(s2.threads < s1.threads);
+    try std.testing.expect(s2.threads >= 1);
+    try std.testing.expectEqual(@as(usize, 2), engine.rt.sessionsAlive());
+    // Releasing a session frees its share for the next one: with
+    // s1 still live, a new session gets the same share s2 had.
+    const s2_threads = s2.threads;
+    s2.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), engine.rt.sessionsAlive());
+    var s3 = try engine.createSession("moonshine-small", .asr, .offline);
+    defer s3.deinit(alloc);
+    try std.testing.expectEqual(s2_threads, s3.threads);
 }
 
 test "lazy loading: asr run succeeds when the tts model file is missing" {
