@@ -154,6 +154,21 @@ pub const Engine = struct {
         self.pool.release(frame);
     }
 
+    /// Discard every frame queued in the output ring, returning
+    /// each to the pool (Feature 4: an interrupt stops the speaker
+    /// at once — queued TTS audio must not play after it). Returns
+    /// the number of frames discarded. The playback thread pops
+    /// with tryPop, so a frame already in flight is out of the ring
+    /// and is unaffected; the next pop sees an empty ring.
+    pub fn discardOutput(self: *Engine) usize {
+        var n: usize = 0;
+        while (self.output_ring.tryPop()) |frame| {
+            self.returnFrame(frame);
+            n += 1;
+        }
+        return n;
+    }
+
     /// Reclaim all per-frame scratch at once (bump arena reset).
     pub fn resetScratch(self: *Engine) void {
         self.arena.reset();
@@ -651,4 +666,34 @@ test "engine frame borrow/return and scratch reset" {
     try std.testing.expect(engine.arena.usedBytes() > 0);
     engine.resetScratch();
     try std.testing.expectEqual(@as(usize, 0), engine.arena.usedBytes());
+}
+
+test "discardOutput returns queued output frames to the pool" {
+    const alloc = std.testing.allocator;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\
+    );
+    var eng = try Engine.init(alloc, std.testing.io, cfg);
+    defer eng.deinit();
+    const full = eng.pool.available();
+    // Queue 5 frames in the output ring (as the live path would).
+    for (0..5) |_| {
+        const f = eng.borrowFrame().?;
+        try std.testing.expect(eng.output_ring.tryPush(f));
+    }
+    try std.testing.expectEqual(@as(usize, 5), eng.output_ring.len());
+    try std.testing.expectEqual(full - 5, eng.pool.available());
+    // Interrupt: discard the queued audio, frames back in the pool.
+    const discarded = eng.discardOutput();
+    try std.testing.expectEqual(@as(usize, 5), discarded);
+    try std.testing.expectEqual(@as(usize, 0), eng.output_ring.len());
+    try std.testing.expectEqual(full, eng.pool.available());
+    // Discarding an empty ring is a no-op.
+    try std.testing.expectEqual(@as(usize, 0), eng.discardOutput());
 }

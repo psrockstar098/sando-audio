@@ -428,6 +428,10 @@ pub const Server = struct {
                     const id = target["/v1/conversation/".len .. target.len - "/ask".len];
                     if (id.len > 0) return self.handleConversationAsk(alloc, req, id);
                 }
+                if (std.mem.startsWith(u8, target, "/v1/conversation/") and std.mem.endsWith(u8, target, "/interrupt")) {
+                    const id = target["/v1/conversation/".len .. target.len - "/interrupt".len];
+                    if (id.len > 0) return self.handleConversationInterrupt(alloc, req, id);
+                }
                 return self.respondError(alloc, req, .not_found, "unknown route");
             },
             .DELETE => {
@@ -454,6 +458,10 @@ pub const Server = struct {
             if (std.mem.endsWith(u8, target, "/ask")) return switch (method) {
                 .POST => "POST /v1/conversation/:id/ask",
                 else => "OTHER /v1/conversation/:id/ask",
+            };
+            if (std.mem.endsWith(u8, target, "/interrupt")) return switch (method) {
+                .POST => "POST /v1/conversation/:id/interrupt",
+                else => "OTHER /v1/conversation/:id/interrupt",
             };
             return switch (method) {
                 .GET => "GET /v1/conversation/:id",
@@ -899,6 +907,38 @@ pub const Server = struct {
         const entry = self.sessions.get(id) orelse return false;
         entry.conv.cancel_requested.store(true, .release);
         return true;
+    }
+
+    /// Interrupt a conversation (Feature 4): stop its turn in
+    /// flight and discard the queued output audio so the speaker
+    /// stops at once. Sets the atomic cancel flag (see
+    /// cancelConversation) and drains the engine's output ring back
+    /// to the pool. Returns null when no conversation with that id
+    /// exists (the ring is left alone — a failed request must not
+    /// discard audio); otherwise the number of frames discarded.
+    /// The duplex endpoint (Feature 3) will call this too when an
+    /// interrupt control message arrives on /v1/stream.
+    pub fn interruptConversation(self: *Server, id: []const u8) ?usize {
+        if (!self.cancelConversation(id)) return null;
+        if (self.eng) |*eng| return eng.discardOutput();
+        return 0;
+    }
+
+    /// Interrupt a conversation (Feature 4): POST
+    /// /v1/conversation/:id/interrupt. Stops the turn in flight
+    /// (the atomic cancel flag) and discards the queued output
+    /// audio so the speaker stops at once. The partial reply is
+    /// already preserved in history by processText (it appends the
+    /// partial assistant turn when the brain stream is cancelled);
+    /// the ask response carries partial_reply. No body is needed.
+    fn handleConversationInterrupt(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, id: []const u8) !void {
+        const discarded = self.interruptConversation(id) orelse
+            return self.respondError(alloc, req, .session_not_found, "no conversation with that id");
+        return self.json(alloc, req, .ok, .{
+            .id = id,
+            .interrupted = true,
+            .discarded = discarded,
+        });
     }
 
     fn handleConversationAsk(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, id: []const u8) !void {
@@ -3046,4 +3086,70 @@ test "integration: streaming tts serves a cached clip as raw pcm without loading
     // No model load and no session: the cache served the request.
     try std.testing.expect(server.tts == null);
     try std.testing.expectEqual(@as(u64, 0), server.eng.?.rt.loads);
+}
+
+test "integration: interrupt stops a conversation and flushes the output ring" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // Create a conversation (mock brain, no models).
+    const payload = "{\"language\":\"en\"}";
+    const create_req = try std.fmt.allocPrint(alloc, "POST /v1/conversation HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ payload.len, payload });
+    defer alloc.free(create_req);
+    const r = try testRequestRetry(alloc, io, port, create_req);
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 201), r.status);
+    const id_start = std.mem.indexOf(u8, r.body, "\"id\":\"").? + 6;
+    const id_end = std.mem.indexOfScalarPos(u8, r.body, id_start, '"').?;
+    const conv_id = try alloc.dupe(u8, r.body[id_start..id_end]);
+    defer alloc.free(conv_id);
+
+    // Queue 3 frames of TTS audio in the engine's output ring (the
+    // speaker has not played them yet).
+    const srv_eng = &server.eng.?;
+    const full = srv_eng.pool.available();
+    for (0..3) |_| {
+        const f = srv_eng.borrowFrame().?;
+        try std.testing.expect(srv_eng.output_ring.tryPush(f));
+    }
+    try std.testing.expectEqual(@as(usize, 3), srv_eng.output_ring.len());
+
+    // Interrupt it.
+    const int_req = try std.fmt.allocPrint(alloc, "POST /v1/conversation/{s}/interrupt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{conv_id});
+    defer alloc.free(int_req);
+    const ir = try testRequestRetry(alloc, io, port, int_req);
+    defer alloc.free(ir.body);
+    try std.testing.expectEqual(@as(u16, 200), ir.status);
+    try std.testing.expect(std.mem.indexOf(u8, ir.body, "\"interrupted\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir.body, "\"discarded\":3") != null);
+    // The ring is flushed and the frames are back in the pool.
+    try std.testing.expectEqual(@as(usize, 0), srv_eng.output_ring.len());
+    try std.testing.expectEqual(full, srv_eng.pool.available());
+    // The cancel flag is set (the turn stops).
+    server.sessions_mu.lockUncancelable(io);
+    const entry = server.sessions.get(conv_id).?;
+    server.sessions_mu.unlock(io);
+    try std.testing.expect(entry.conv.cancel_requested.load(.acquire));
+
+    // Unknown id → 404.
+    const bad = try testRequestRetry(alloc, io, port, "POST /v1/conversation/no-such-id/interrupt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    defer alloc.free(bad.body);
+    try std.testing.expectEqual(@as(u16, 404), bad.status);
+    try std.testing.expect(std.mem.indexOf(u8, bad.body, "\"code\":\"session_not_found\"") != null);
 }
