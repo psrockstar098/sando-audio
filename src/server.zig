@@ -408,6 +408,7 @@ pub const Server = struct {
                 if (std.mem.eql(u8, target, "/v1/conversations")) return self.handleConversationsList(alloc, req);
                 if (std.mem.eql(u8, target, "/v1/metrics")) return self.handleMetrics(alloc, req);
                 if (std.mem.eql(u8, target, "/v1/audio/devices")) return self.handleAudioDevices(alloc, req);
+                if (std.mem.eql(u8, target, "/v1/stream")) return self.handleStream(alloc, req);
                 if (std.mem.startsWith(u8, target, "/v1/conversation/")) {
                     const id = target["/v1/conversation/".len..];
                     if (std.mem.indexOfScalar(u8, id, '/') == null and id.len > 0) {
@@ -479,6 +480,7 @@ pub const Server = struct {
                     if (std.mem.eql(u8, target, "/v1/models")) break :blk "GET /v1/models";
                     if (std.mem.eql(u8, target, "/v1/languages")) break :blk "GET /v1/languages";
                     if (std.mem.eql(u8, target, "/v1/conversations")) break :blk "GET /v1/conversations";
+                    if (std.mem.eql(u8, target, "/v1/stream")) break :blk "GET /v1/stream";
                     if (std.mem.eql(u8, target, "/v1/metrics")) break :blk "GET /v1/metrics";
                     if (std.mem.eql(u8, target, "/v1/audio/devices")) break :blk "GET /v1/audio/devices";
                     break :blk "GET unknown";
@@ -775,6 +777,21 @@ pub const Server = struct {
         // "en" is the legacy code for Liberian English ("en-lr").
         lang_code = language.normalizeCode(lang_code) orelse
             return self.respondError(alloc, req, .bad_request, "unknown language code");
+        const entry = self.createConversationEntry(voice, lang_code) catch |err|
+            return self.respondError(alloc, req, .internal, @errorName(err));
+        const id = entry.conv.session.id;
+        const body = try std.fmt.allocPrint(alloc, "{{\"id\":\"{s}\",\"language\":\"{s}\",\"voice\":\"{s}\",\"turns\":0}}", .{ id, lang_code, voice });
+        return self.respondJson(req, .created, body);
+    }
+
+    /// Create a conversation entry and register it (evicting the
+    /// oldest when at the cap). Shared by POST /v1/conversation and
+    /// the duplex endpoint (Feature 3), which registers its own
+    /// conversation so the HTTP interrupt endpoint can target it
+    /// too. Returns the entry (owned by the server's sessions map;
+    /// it stays registered after a duplex connection closes, like
+    /// any conversation, and is evicted at the cap).
+    fn createConversationEntry(self: *Server, voice: []const u8, lang_code: []const u8) !*SessionEntry {
         // Evict the oldest session when at the cap. Removed from
         // the map under sessions_mu, then deinit'd under its own
         // mu — an in-flight ask may still hold it (Fix 2). No
@@ -802,7 +819,7 @@ pub const Server = struct {
         mock.* = .{};
         errdefer self.alloc.destroy(mock);
         const conv = conversation.Conversation.init(self.alloc, self.io, mock.asBrain(), voice, lang_code) catch |err|
-            return self.respondError(alloc, req, .internal, @errorName(err));
+            return err;
         var conv_mut = conv;
         // Operator persona override from the server config;
         // otherwise the built-in Sando persona is the default.
@@ -838,8 +855,7 @@ pub const Server = struct {
         try self.sessions.put(id, entry);
         try self.session_order.append(self.alloc, id);
         self.sessions_mu.unlock(self.io);
-        const body = try std.fmt.allocPrint(alloc, "{{\"id\":\"{s}\",\"language\":\"{s}\",\"voice\":\"{s}\",\"turns\":0}}", .{ id, lang_code, voice });
-        return self.respondJson(req, .created, body);
+        return entry;
     }
 
     fn handleConversationsList(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request) !void {
@@ -939,6 +955,435 @@ pub const Server = struct {
             .interrupted = true,
             .discarded = discarded,
         });
+    }
+
+    // --- Full-duplex audio (Feature 3) ---
+    //
+    // GET /v1/stream upgrades to a WebSocket (RFC 6455, std.http).
+    // Protocol:
+    //   client -> server, binary: s16 PCM, 24 kHz, mono,
+    //     little-endian, frames <= 4 KB (10-80 ms each). Fed to the
+    //     streaming ASR pump; partial/final transcripts come back
+    //     as JSON. A 600 ms pause ends the turn (the VAD endpoint)
+    //     and the brain answers it.
+    //   client -> server, text (JSON):
+    //     {"type":"text","text":"..."} — a text turn (the same
+    //       reply as POST /v1/conversation/:id/ask, over the
+    //       socket).
+    //     {"type":"interrupt"} — stop the turn in flight (Feature
+    //       4: the atomic cancel + the streaming TTS streamReset +
+    //       the output-ring flush) and ack.
+    //     {"type":"close"} — clean close.
+    //   server -> client, text (JSON):
+    //     {"type":"ready","conversation_id":"..."}
+    //     {"type":"partial","text":"..."} — only when the backend
+    //       emits one (Moonshine does not).
+    //     {"type":"final","text":"...","language":"..."} — the
+    //       turn's ASR text, before the reply.
+    //     {"type":"reply","transcript":"...","reply":"...","asr":..,
+    //       "brain":..,"tts":..,"barged_in":..,"partial_reply":..}
+    //     {"type":"interrupted","discarded":N}
+    //     {"type":"error","message":"..."}
+    //   server -> client, binary: s16 PCM, 24 kHz, mono — one
+    //     frame per 10 ms of TTS audio, as each chunk is spoken.
+    //
+    // Two threads per connection (the plan's duplex runner):
+    //   uplink (the worker thread): reads the socket, feeds the
+    //     ASR pump + VAD, queues turns.
+    //   downlink (one thread per connection): pops turn jobs and
+    //     runs them (brain + streaming TTS) while the uplink keeps
+    //     listening. The TTS worker (Fix 1) is a third thread
+    //     during a turn. All socket writes go through one mutex.
+    // The duplex conversation stays registered in the server's
+    // sessions map after the connection closes (like any
+    // conversation), so the HTTP interrupt endpoint can target it
+    // too — and so a turn in flight never uses a freed entry.
+
+    const DuplexTurn = struct {
+        kind: enum { audio, text },
+        audio: []const f32 = &.{},
+        text: []const u8 = "",
+    };
+
+    const DuplexState = struct {
+        server: *Server,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        ws: std.http.Server.WebSocket,
+        write_mu: std.Io.Mutex = .init,
+        closed: std.atomic.Value(bool) = .init(false),
+        conv_id: []const u8,
+        asr_stream: runtime.Session,
+        asr_turn: runtime.Session,
+        tts_stream: ?runtime.Session,
+        live: streaming.LiveStream,
+        energy: vad.EnergyVad,
+        pending: std.ArrayList(f32),
+        segments_at_turn_start: usize = 0,
+        turn_queue: memory.BoundedQueue(DuplexTurn),
+        scratch: std.ArrayList(f32),
+
+        fn sendJson(self: *DuplexState, body: []const u8) !void {
+            if (self.closed.load(.acquire)) return error.Cancelled;
+            self.write_mu.lockUncancelable(self.io);
+            defer self.write_mu.unlock(self.io);
+            if (self.closed.load(.acquire)) return error.Cancelled;
+            try self.ws.writeMessage(body, .text);
+        }
+
+        fn sendBinary(self: *DuplexState, pcm: []const u8) !void {
+            if (self.closed.load(.acquire)) return error.Cancelled;
+            self.write_mu.lockUncancelable(self.io);
+            defer self.write_mu.unlock(self.io);
+            if (self.closed.load(.acquire)) return error.Cancelled;
+            try self.ws.writeMessage(pcm, .binary);
+        }
+
+        fn sendPong(self: *DuplexState) !void {
+            if (self.closed.load(.acquire)) return error.Cancelled;
+            self.write_mu.lockUncancelable(self.io);
+            defer self.write_mu.unlock(self.io);
+            if (self.closed.load(.acquire)) return error.Cancelled;
+            try self.ws.writeMessage(&.{}, .pong);
+        }
+    };
+
+    // JSON shapes for the duplex protocol (stringified with
+    // std.json.Stringify, like the HTTP handlers).
+    const DuplexReadyJson = struct { @"type": []const u8 = "ready", conversation_id: []const u8 };
+    const DuplexPartialJson = struct { @"type": []const u8 = "partial", text: []const u8 };
+    const DuplexFinalJson = struct { @"type": []const u8 = "final", text: []const u8, language: []const u8 };
+    const DuplexReplyJson = struct {
+        @"type": []const u8 = "reply",
+        transcript: []const u8,
+        reply: []const u8,
+        asr: []const u8,
+        brain: []const u8,
+        tts: []const u8,
+        barged_in: bool,
+        partial_reply: ?[]const u8,
+    };
+    const DuplexInterruptedJson = struct { @"type": []const u8 = "interrupted", discarded: usize };
+    const DuplexErrorJson = struct { @"type": []const u8 = "error", message: []const u8 };
+    const DuplexControl = struct {
+        @"type": []const u8,
+        text: ?[]const u8 = null,
+    };
+
+    /// TTS delivery for the duplex (Conversation.on_tts_audio):
+    /// each chunk becomes 10 ms binary frames on the socket. Runs
+    /// in the TTS worker thread (Fix 1) during a turn; the write
+    /// mutex serializes it with the uplink's JSON writes. A closed
+    /// connection returns an error the caller counts (Fix 8).
+    fn duplexTtsDeliver(ctx: *anyopaque, sentence: []const u8, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+        _ = sentence;
+        _ = sample_rate;
+        _ = channels;
+        const state: *DuplexState = @ptrCast(@alignCast(ctx));
+        var i: usize = 0;
+        while (i < samples.len) {
+            const n = @min(240, samples.len - i);
+            var pcm: [480]u8 = undefined;
+            for (samples[i .. i + n], 0..) |s, j| {
+                const v: i16 = @intFromFloat(@round(@max(-1, @min(1, s)) * 32767));
+                const uv: u16 = @bitCast(v);
+                pcm[j * 2] = @intCast(uv & 0xff);
+                pcm[j * 2 + 1] = @intCast(uv >> 8);
+            }
+            // A short last chunk is padded with silence so every
+            // frame is a whole 10 ms.
+            for (n..240) |j| {
+                pcm[j * 2] = 0;
+                pcm[j * 2 + 1] = 0;
+            }
+            try state.sendBinary(pcm[0 .. 240 * 2]);
+            i += n;
+        }
+    }
+
+    /// The downlink thread: pops turn jobs and runs them (brain +
+    /// streaming TTS) while the uplink keeps listening. One thread
+    /// per connection, joined when the connection closes.
+    fn duplexDownlink(state: *DuplexState) void {
+        while (true) {
+            const job = state.turn_queue.pop() orelse break; // null: closed and drained
+            if (state.closed.load(.acquire)) continue; // drop it, keep draining
+            // Fix 2 acquisition protocol: look the conversation up
+            // and hold its mu across the turn, so two turns for one
+            // conversation serialize and it cannot be evicted
+            // under the worker.
+            state.server.sessions_mu.lockUncancelable(state.io);
+            const entry = state.server.sessions.get(state.conv_id) orelse {
+                state.server.sessions_mu.unlock(state.io);
+                const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = "conversation gone" }, .{}) catch continue;
+                state.sendJson(err_json) catch {};
+                continue;
+            };
+            entry.mu.lockUncancelable(state.io);
+            state.server.sessions_mu.unlock(state.io);
+            defer entry.mu.unlock(state.io);
+            // The turn's sessions: the duplex's own offline ASR
+            // (the turn transcript) and streaming TTS (chunked
+            // audio into the socket).
+            entry.conv.asr = &state.asr_turn;
+            if (state.tts_stream) |*s| entry.conv.tts = s;
+            var result = switch (job.kind) {
+                .audio => entry.conv.processAudio(job.audio, live_audio.sample_rate, 1) catch |err| {
+                    const msg = std.fmt.allocPrint(state.alloc, "turn failed: {t}", .{err}) catch continue;
+                    const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = msg }, .{}) catch continue;
+                    state.sendJson(err_json) catch {};
+                    continue;
+                },
+                .text => entry.conv.processText(job.text) catch |err| {
+                    const msg = std.fmt.allocPrint(state.alloc, "turn failed: {t}", .{err}) catch continue;
+                    const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = msg }, .{}) catch continue;
+                    state.sendJson(err_json) catch {};
+                    continue;
+                },
+            };
+            defer result.deinit(state.server.alloc);
+            // The final ASR text first, then the turn reply.
+            const final_json = std.json.Stringify.valueAlloc(state.alloc, DuplexFinalJson{
+                .text = result.transcript,
+                .language = entry.conv.session.language,
+            }, .{}) catch continue;
+            state.sendJson(final_json) catch {};
+            const reply_json = std.json.Stringify.valueAlloc(state.alloc, DuplexReplyJson{
+                .transcript = result.transcript,
+                .reply = result.reply,
+                .asr = @tagName(result.asr),
+                .brain = @tagName(result.brain),
+                .tts = @tagName(result.tts),
+                .barged_in = result.barged_in,
+                .partial_reply = result.partial_reply,
+            }, .{}) catch continue;
+            state.sendJson(reply_json) catch {};
+        }
+    }
+
+    /// One binary audio frame from the client: s16 PCM into the
+    /// ASR pump + energy VAD, and a turn when the endpoint fires.
+    fn duplexOnAudio(self: *Server, state: *DuplexState, data: []const u8) !void {
+        _ = self;
+        // s16 PCM, 24 kHz, mono, little-endian. An odd trailing
+        // byte is dropped (a whole sample is needed).
+        const n_samples = data.len / 2;
+        if (n_samples == 0) return;
+        state.scratch.clearRetainingCapacity();
+        try state.scratch.ensureTotalCapacity(state.alloc, n_samples);
+        for (0..n_samples) |i| {
+            const uv: u16 = @as(u16, data[i * 2]) | (@as(u16, data[i * 2 + 1]) << 8);
+            const v: i16 = @bitCast(uv);
+            state.scratch.appendAssumeCapacity(@as(f32, @floatFromInt(v)) / 32768.0);
+        }
+        // Feed the pump (it batches to the family's chunk) and the
+        // energy VAD (Moonshine emits no VAD events until finish,
+        // so the tracker would never see a segment without it).
+        const events = try state.live.pushMic(state.scratch.items, live_audio.sample_rate, 1);
+        defer {
+            for (events) |*ev| ev.deinit(state.alloc);
+            state.alloc.free(events);
+        }
+        for (events) |ev| {
+            if (ev.text) |t| {
+                const partial = std.json.Stringify.valueAlloc(state.alloc, DuplexPartialJson{ .text = t }, .{}) catch continue;
+                state.sendJson(partial) catch {};
+            }
+        }
+        if (state.energy.feed(state.scratch.items)) |act| try state.live.tracker.feed(act);
+        // Collect the turn's audio (the downlink transcribes it
+        // with the offline session when the endpoint fires).
+        try state.pending.appendSlice(state.alloc, state.scratch.items);
+        const new_speech = state.live.tracker.segmentCount() > state.segments_at_turn_start;
+        if (new_speech and state.live.endpointDetected(state.live.pushed_samples)) {
+            const turn_audio = try state.alloc.dupe(f32, state.pending.items);
+            if (!state.turn_queue.tryPush(.{ .kind = .audio, .audio = turn_audio })) {
+                state.alloc.free(turn_audio);
+                const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = "turn queue full" }, .{}) catch return;
+                try state.sendJson(err_json);
+            }
+            state.pending.clearRetainingCapacity();
+            state.segments_at_turn_start = state.live.tracker.segmentCount();
+        }
+    }
+
+    /// One text control message from the client. Returns true when
+    /// the connection should close (a "close" control).
+    fn duplexOnControl(self: *Server, state: *DuplexState, data: []const u8) !bool {
+        const parsed = oneapi.parseJsonBody(DuplexControl, state.alloc, data) orelse {
+            const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = "bad control message (expected {\"type\":\"text\"|\"interrupt\"|\"close\"})" }, .{}) catch return false;
+            try state.sendJson(err_json);
+            return false;
+        };
+        defer parsed.deinit();
+        const kind = parsed.value.@"type";
+        if (std.mem.eql(u8, kind, "text")) {
+            const text = parsed.value.text orelse {
+                const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = "a text control needs a \"text\" field" }, .{}) catch return false;
+                try state.sendJson(err_json);
+                return false;
+            };
+            const owned = try state.alloc.dupe(u8, text);
+            if (!state.turn_queue.tryPush(.{ .kind = .text, .text = owned })) {
+                state.alloc.free(owned);
+                const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = "turn queue full" }, .{}) catch return false;
+                try state.sendJson(err_json);
+            }
+            return false;
+        } else if (std.mem.eql(u8, kind, "interrupt")) {
+            // Feature 4 over the socket: stop the turn (the atomic
+            // cancel), reset the streaming TTS session (a fresh
+            // synthesis starts clean), flush the output ring.
+            const discarded = self.interruptConversation(state.conv_id) orelse 0;
+            state.live.stopSpeaking() catch {};
+            const ack = std.json.Stringify.valueAlloc(state.alloc, DuplexInterruptedJson{ .discarded = discarded }, .{}) catch return false;
+            try state.sendJson(ack);
+            return false;
+        } else if (std.mem.eql(u8, kind, "close")) {
+            state.closed.store(true, .release);
+            return true;
+        } else {
+            const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = "unknown control type (expected \"text\"|\"interrupt\"|\"close\")" }, .{}) catch return false;
+            try state.sendJson(err_json);
+            return false;
+        }
+    }
+
+    /// The uplink: read WebSocket frames until the client goes
+    /// away. Runs in the worker thread.
+    fn duplexReadLoop(self: *Server, state: *DuplexState) void {
+        const ready_json = std.json.Stringify.valueAlloc(state.alloc, DuplexReadyJson{ .conversation_id = state.conv_id }, .{}) catch return;
+        state.sendJson(ready_json) catch return;
+        while (!state.closed.load(.acquire)) {
+            const msg = state.ws.readSmallMessage() catch break;
+            switch (msg.opcode) {
+                .binary => self.duplexOnAudio(state, msg.data) catch |err| {
+                    const err_json = std.json.Stringify.valueAlloc(state.alloc, DuplexErrorJson{ .message = @errorName(err) }, .{}) catch break;
+                    state.sendJson(err_json) catch break;
+                },
+                .text => {
+                    if (self.duplexOnControl(state, msg.data) catch false) break;
+                },
+                .ping => state.sendPong() catch break,
+                else => {},
+            }
+        }
+    }
+
+    /// Full-duplex audio (Feature 3): GET /v1/stream upgrades to
+    /// a WebSocket. The ASR model must load before the upgrade (a
+    /// missing model is a 503 while the connection is still HTTP);
+    /// the TTS model is optional (a machine too small for it still
+    /// gets transcripts + text replies, with tts unavailable).
+    fn handleStream(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request) !void {
+        const upgrade = std.http.Server.Request.upgradeRequested(req);
+        const key = switch (upgrade) {
+            .websocket => |k| k orelse return self.respondError(alloc, req, .bad_request, "websocket upgrade needs a sec-websocket-key header"),
+            else => return self.respondError(alloc, req, .bad_request, "this endpoint needs a websocket upgrade (GET /v1/stream with Upgrade: websocket)"),
+        };
+        if (self.eng == null)
+            return self.respondError(alloc, req, .engine_unavailable, "no engine configured (this server has no models)");
+        const eng = &self.eng.?;
+        // Load the ASR model + create the sessions before the
+        // upgrade, so a failure here is still an HTTP error.
+        eng.loadModelsForTask(.asr) catch |err|
+            return self.respondError(alloc, req, .asr_unavailable, @errorName(err));
+        const asr_model = pickAsrModel(&eng.cfg) orelse
+            return self.respondError(alloc, req, .asr_unavailable, "no asr model in config");
+        const state = try alloc.create(DuplexState);
+        state.* = .{
+            .server = self,
+            .alloc = alloc,
+            .io = self.io,
+            .ws = undefined,
+            .conv_id = undefined,
+            .asr_stream = undefined,
+            .asr_turn = undefined,
+            .tts_stream = null,
+            .live = undefined,
+            .energy = vad.EnergyVad.init(live_audio.sample_rate),
+            .pending = .empty,
+            .turn_queue = try memory.BoundedQueue(DuplexTurn).init(alloc, self.io, 4),
+            .scratch = .empty,
+        };
+        errdefer {
+            state.turn_queue.deinit(alloc);
+            state.pending.deinit(alloc);
+            state.scratch.deinit(alloc);
+            alloc.destroy(state);
+        }
+        state.asr_stream = eng.createSession(asr_model.name, .asr, .streaming) catch |err|
+            return self.respondError(alloc, req, .asr_unavailable, @errorName(err));
+        errdefer state.asr_stream.deinit(self.alloc);
+        state.asr_turn = eng.createSession(asr_model.name, .asr, .offline) catch |err|
+            return self.respondError(alloc, req, .asr_unavailable, @errorName(err));
+        errdefer state.asr_turn.deinit(self.alloc);
+        // The TTS session is optional: a machine too small for the
+        // model still gets transcripts + text replies.
+        if (pickModel(&eng.cfg, null, .tts)) |tts_model| {
+            const fits = if (std.Io.Dir.cwd().statFile(self.io, tts_model.file, .{})) |st| switch (oneapi.FitCheck.check(self.alloc, self.io, st.size)) {
+                .fits => true,
+                else => false,
+            } else |_| false;
+            if (fits) {
+                eng.loadModelsForTask(.tts) catch {};
+                if (eng.createSession(tts_model.name, .tts, .streaming)) |s| {
+                    state.tts_stream = s;
+                } else |_| {}
+            }
+        }
+        errdefer if (state.tts_stream) |*s| s.deinit(self.alloc);
+        // The LiveStream pump (over the streaming ASR session).
+        state.live = streaming.LiveStream.init(alloc, &state.asr_stream, if (state.tts_stream) |*s| s else null, live_audio.sample_rate);
+        errdefer state.live.deinit();
+        state.asr_stream.streamStart(alloc, null) catch |err|
+            return self.respondError(alloc, req, .asr_unavailable, @errorName(err));
+        state.live.configureChunking() catch {};
+        // Register the conversation (so the HTTP interrupt endpoint
+        // can target it too) and wire the duplex sessions into it.
+        const entry = self.createConversationEntry("v1", "en") catch |err|
+            return self.respondError(alloc, req, .internal, @errorName(err));
+        state.conv_id = entry.conv.session.id;
+        if (pickModel(&eng.cfg, null, .tts)) |tts_model| {
+            entry.conv.session.reference_wav = tts_model.reference_wav;
+            entry.conv.session.reference_text = tts_model.reference_text;
+        }
+        entry.conv.asr = &state.asr_turn;
+        if (state.tts_stream) |*s| entry.conv.tts = s;
+        entry.conv.on_tts_audio = duplexTtsDeliver;
+        entry.conv.tts_audio_ctx = state;
+        // Upgrade (the 101) — everything is ready.
+        state.ws = req.respondWebSocket(.{ .key = key }) catch |err| return err;
+        // The downlink runs turns while the uplink reads.
+        const downlink = std.Thread.spawn(.{}, duplexDownlink, .{state}) catch |err| {
+            // No downlink thread: the uplink cannot run turns, so
+            // close the connection rather than serve a half-duplex
+            // socket that silently drops turns.
+            state.closed.store(true, .release);
+            state.turn_queue.close();
+            if (state.tts_stream) |*s| s.deinit(self.alloc);
+            state.asr_turn.deinit(self.alloc);
+            state.asr_stream.deinit(self.alloc);
+            state.live.deinit();
+            state.turn_queue.deinit(alloc);
+            state.pending.deinit(alloc);
+            state.scratch.deinit(alloc);
+            alloc.destroy(state);
+            return err;
+        };
+        self.duplexReadLoop(state);
+        // The client is gone: stop the downlink, join it, clean up.
+        state.closed.store(true, .release);
+        state.turn_queue.close();
+        downlink.join();
+        if (state.tts_stream) |*s| s.deinit(self.alloc);
+        state.asr_turn.deinit(self.alloc);
+        state.asr_stream.deinit(self.alloc);
+        state.live.deinit();
+        state.turn_queue.deinit(alloc);
+        state.pending.deinit(alloc);
+        state.scratch.deinit(alloc);
+        alloc.destroy(state);
     }
 
     fn handleConversationAsk(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, id: []const u8) !void {
@@ -3152,4 +3597,278 @@ test "integration: interrupt stops a conversation and flushes the output ring" {
     defer alloc.free(bad.body);
     try std.testing.expectEqual(@as(u16, 404), bad.status);
     try std.testing.expect(std.mem.indexOf(u8, bad.body, "\"code\":\"session_not_found\"") != null);
+}
+
+/// --- Minimal WebSocket client for the duplex tests (Feature 3).
+/// The RFC 6455 handshake, masked frames out, unmasked frames in.
+/// Only what the test needs: text/binary/ping out; text/binary/
+/// pong in. The caller holds ONE reader + writer for the whole
+/// connection (a fresh Reader per call would drop bytes the
+/// previous one buffered from the socket).
+
+/// Send the WebSocket handshake for GET /v1/stream and expect a
+/// 101 Switching Protocols. The reader/writer stay open for frames.
+fn wsHandshake(reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
+    // The RFC 6455 example key (the server echoes the accept; the
+    // test checks the 101, not the SHA-1).
+    try writer.writeAll("GET /v1/stream HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    try writer.flush();
+    // Read the 101 headers (until \r\n\r\n).
+    var head: [4096]u8 = undefined;
+    var n: usize = 0;
+    while (n < head.len) {
+        const b = try reader.takeByte();
+        head[n] = b;
+        n += 1;
+        if (n >= 4 and std.mem.eql(u8, head[n - 4 .. n], "\r\n\r\n")) break;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, head[0..n], "HTTP/1.1 101"));
+}
+
+/// Send one masked frame (client -> server must be masked).
+/// opcode 1 = text, 2 = binary, 8 = close, 9 = ping.
+fn wsSendFrame(writer: *std.Io.Writer, opcode: u8, payload: []const u8) !void {
+    var hdr: [14]u8 = undefined;
+    hdr[0] = 0x80 | opcode; // FIN + opcode
+    var hlen: usize = 2;
+    if (payload.len < 126) {
+        hdr[1] = 0x80 | @as(u8, @intCast(payload.len));
+    } else if (payload.len <= 0xffff) {
+        hdr[1] = 0x80 | 126;
+        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+        hlen = 4;
+    } else {
+        hdr[1] = 0x80 | 127;
+        std.mem.writeInt(u64, hdr[2..10], @intCast(payload.len), .big);
+        hlen = 10;
+    }
+    // A fixed mask (the RFC 6455 example).
+    const mask = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
+    @memcpy(hdr[hlen .. hlen + 4], &mask);
+    hlen += 4;
+    try writer.writeAll(hdr[0..hlen]);
+    // Mask the payload (the test frames are at most a few KB).
+    var masked: [8192]u8 = undefined;
+    var off: usize = 0;
+    while (off < payload.len) {
+        const n = @min(masked.len, payload.len - off);
+        for (payload[off .. off + n], 0..) |b, i| masked[i] = b ^ mask[(off + i) % 4];
+        try writer.writeAll(masked[0..n]);
+        off += n;
+    }
+    try writer.flush();
+}
+
+/// Read one server frame (unmasked). Returns the opcode and an
+/// owned payload (the caller frees it).
+const WsFrame = struct { opcode: u8, payload: []u8 };
+fn wsReadFrame(reader: *std.Io.Reader, alloc: std.mem.Allocator) !WsFrame {
+    const b0 = try reader.takeByte();
+    const b1 = try reader.takeByte();
+    const opcode = b0 & 0x0f;
+    try std.testing.expect(b0 & 0x80 != 0); // the server never fragments
+    try std.testing.expect(b1 & 0x80 == 0); // server frames are unmasked
+    const len7 = b1 & 0x7f;
+    var len: usize = len7;
+    if (len7 == 126) len = try reader.takeInt(u16, .big);
+    if (len7 == 127) len = @intCast(try reader.takeInt(u64, .big));
+    const borrowed = try reader.take(len);
+    const payload = try alloc.dupe(u8, borrowed);
+    return .{ .opcode = opcode, .payload = payload };
+}
+
+/// Watchdog for the duplex test: if the server never answers, the
+/// test would block in a socket read forever. A detached thread
+/// closes the stream after `seconds` unless `done` is set, so the
+/// read fails and the test fails instead of hanging the suite.
+fn wsWatchdog(stream: *std.Io.net.Stream, io: std.Io, done: *std.atomic.Value(bool), seconds: u64) void {
+    var waited: u64 = 0;
+    while (waited < seconds) : (waited += 1) {
+        std.Io.sleep(io, .fromMilliseconds(1000), .awake) catch {};
+        if (done.load(.acquire)) return;
+    }
+    stream.close(io);
+}
+
+test "integration: websocket duplex streams asr and answers a text turn" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const asr_path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(io, asr_path, .{}) catch return error.SkipZigTest;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\streaming = true
+        \\language = "en"
+        \\[[models]]
+        \\name = "qwen3-tts-0.6b"
+        \\kind = "tts"
+        \\file = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf"
+        \\voice = "liberian-voice-01"
+        \\reference_wav = "assets/voices/demo-voice.wav"
+        \\reference_text = "Hello, this is Sando, your Liberian voice. I can hear you, and I can speak."
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // Connect + handshake.
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var done = std.atomic.Value(bool).init(false);
+    defer done.store(true, .release);
+    const watchdog = try std.Thread.spawn(.{}, wsWatchdog, .{ &stream, io, &done, 120 });
+    watchdog.detach();
+    var rbuf: [8192]u8 = undefined;
+    var wbuf: [8192]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var writer = stream.writer(io, &wbuf);
+    try wsHandshake(&reader.interface, &writer.interface);
+
+    // The ready message carries the conversation id.
+    const ready = try wsReadFrame(&reader.interface, alloc);
+    defer alloc.free(ready.payload);
+    try std.testing.expectEqual(@as(u8, 1), ready.opcode);
+    try std.testing.expect(std.mem.indexOf(u8, ready.payload, "\"type\":\"ready\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ready.payload, "\"conversation_id\":\"") != null);
+
+    // Send the demo voice as 10 ms s16 frames, then 1 s of silence
+    // so the 600 ms endpoint fires and a turn runs.
+    const wav_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "assets/voices/demo-voice.wav", alloc, .limited(1 << 20));
+    defer alloc.free(wav_bytes);
+    var wav = try audio.parseWav(alloc, wav_bytes);
+    defer wav.deinit(alloc);
+    var pcm: [480]u8 = undefined; // 240 samples * 2 bytes
+    var sent: usize = 0;
+    while (sent < wav.samples.len) {
+        const n = @min(240, wav.samples.len - sent);
+        for (wav.samples[sent .. sent + n], 0..) |s, i| {
+            const v: i16 = @intFromFloat(@round(@max(-1, @min(1, s)) * 32767));
+            const uv: u16 = @bitCast(v);
+            pcm[i * 2] = @intCast(uv & 0xff);
+            pcm[i * 2 + 1] = @intCast(uv >> 8);
+        }
+        // Pad a short last frame with silence (the server needs
+        // whole 10 ms frames to count samples).
+        for (n..240) |i| {
+            pcm[i * 2] = 0;
+            pcm[i * 2 + 1] = 0;
+        }
+        try wsSendFrame(&writer.interface, 2, pcm[0 .. 240 * 2]);
+        sent += n;
+    }
+    const silence = std.mem.zeroes([480]u8);
+    for (0..100) |_| try wsSendFrame(&writer.interface, 2, &silence);
+
+    // A ping while the turn runs: the reader thread is free (the
+    // turn runs in the downlink), so the pong must arrive BEFORE
+    // the reply. A single-threaded reader would answer the ping
+    // only after the turn finished — after the reply.
+    try wsSendFrame(&writer.interface, 9, &.{});
+    var saw_pong = false;
+    var pong_before_reply = false;
+    var audio_turn_reply: ?[]u8 = null;
+    defer if (audio_turn_reply) |b| alloc.free(b);
+    var frames: usize = 0;
+    while (frames < 200 and audio_turn_reply == null) : (frames += 1) {
+        const f = try wsReadFrame(&reader.interface, alloc);
+        defer alloc.free(f.payload);
+        switch (f.opcode) {
+            10 => {
+                saw_pong = true;
+                if (audio_turn_reply == null) pong_before_reply = true;
+            },
+            1 => {
+                if (std.mem.indexOf(u8, f.payload, "\"type\":\"reply\"") != null) {
+                    audio_turn_reply = try alloc.dupe(u8, f.payload);
+                }
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_pong);
+    try std.testing.expect(pong_before_reply);
+    try std.testing.expect(audio_turn_reply != null);
+    try std.testing.expect(std.mem.indexOf(u8, audio_turn_reply.?, "Sando") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audio_turn_reply.?, "Good to hear you") != null);
+
+    // A text turn over the same connection.
+    try wsSendFrame(&writer.interface, 1, "{\"type\":\"text\",\"text\":\"hello\"}");
+    var text_reply: ?[]u8 = null;
+    defer if (text_reply) |b| alloc.free(b);
+    var binary_frames: usize = 0;
+    frames = 0;
+    while (frames < 200 and text_reply == null) : (frames += 1) {
+        const f = try wsReadFrame(&reader.interface, alloc);
+        defer alloc.free(f.payload);
+        switch (f.opcode) {
+            2 => binary_frames += 1,
+            1 => {
+                if (std.mem.indexOf(u8, f.payload, "\"type\":\"reply\"") != null) {
+                    text_reply = try alloc.dupe(u8, f.payload);
+                }
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(text_reply != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_reply.?, "Good to hear you") != null);
+    // The TTS audio leg depends on the model fitting this machine:
+    // on the VM it does not (no binary frames, tts unavailable);
+    // on a machine with room it streams (binary frames arrive).
+    const tts_path = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf";
+    const tts_size = (std.Io.Dir.cwd().statFile(io, tts_path, .{}) catch return error.SkipZigTest).size;
+    switch (oneapi.FitCheck.check(alloc, io, tts_size)) {
+        .fits => try std.testing.expect(binary_frames > 0),
+        .too_big => try std.testing.expectEqual(@as(usize, 0), binary_frames),
+        .unknown => {},
+    }
+
+    // Interrupt the (idle) conversation: the control message acks.
+    try wsSendFrame(&writer.interface, 1, "{\"type\":\"interrupt\"}");
+    var ack: ?[]u8 = null;
+    defer if (ack) |b| alloc.free(b);
+    frames = 0;
+    while (frames < 50 and ack == null) : (frames += 1) {
+        const f = try wsReadFrame(&reader.interface, alloc);
+        defer alloc.free(f.payload);
+        if (f.opcode == 1 and std.mem.indexOf(u8, f.payload, "\"type\":\"interrupted\"") != null) {
+            ack = try alloc.dupe(u8, f.payload);
+        }
+    }
+    try std.testing.expect(ack != null);
+    try std.testing.expect(std.mem.indexOf(u8, ack.?, "\"discarded\":") != null);
+
+    // A bad control message is an error, not a disconnect.
+    try wsSendFrame(&writer.interface, 1, "not json");
+    var err_json: ?[]u8 = null;
+    defer if (err_json) |b| alloc.free(b);
+    frames = 0;
+    while (frames < 50 and err_json == null) : (frames += 1) {
+        const f = try wsReadFrame(&reader.interface, alloc);
+        defer alloc.free(f.payload);
+        if (f.opcode == 1 and std.mem.indexOf(u8, f.payload, "\"type\":\"error\"") != null) {
+            err_json = try alloc.dupe(u8, f.payload);
+        }
+    }
+    try std.testing.expect(err_json != null);
+
+    // Clean close.
+    try wsSendFrame(&writer.interface, 8, &.{});
 }
