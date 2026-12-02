@@ -10,3 +10,6 @@ config/sando.toml
 
 __pycache__/
 *.pyc
+
+.tools/
+.build-tmp/
