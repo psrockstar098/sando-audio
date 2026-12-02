@@ -323,6 +323,12 @@ pub const TurnResult = struct {
     asr: LegStatus = .skipped,
     brain: LegStatus = .skipped,
     tts: LegStatus = .skipped,
+    /// Brain leg detail: .ran = the configured brain answered;
+    /// .unavailable = the configured brain failed mid-turn and
+    /// the local mock brain answered instead — the reply is the
+    /// mock's, never claimed as the real brain's. `brain_note`
+    /// names the primary's error when there is one to tell.
+    brain_note: ?[]const u8 = null,
     /// Pulse knowledge leg: .ran = knowledge fetched and injected
     /// into the prompt; .unavailable = Pulse unreachable or had
     /// nothing on the question (the turn still ran, without
@@ -349,6 +355,7 @@ pub const TurnResult = struct {
         alloc.free(self.reply);
         if (self.partial_reply) |p| alloc.free(p);
         if (self.interrupt_text) |t| alloc.free(t);
+        if (self.brain_note) |n| alloc.free(n);
         if (self.pulse_note) |n| alloc.free(n);
         if (self.pulse_context) |c| alloc.free(c);
         self.* = undefined;
@@ -386,6 +393,23 @@ pub const Conversation = struct {
     io: std.Io,
     session: Session,
     brain: brain.Brain,
+    /// Fallback brain, consulted when the primary brain's reply
+    /// errors mid-turn (unreachable, 401, bad SSE, ...). Borrowed
+    /// like `brain`; null = no fallback, an error fails the turn
+    /// as before. The server sets this to its local mock brain
+    /// when the primary is the HTTP brain, so a failed HTTP brain
+    /// still completes the turn — honestly, with the brain leg
+    /// `.unavailable` and a `brain_note` saying the mock
+    /// answered. The CLI leaves it null (an explicit `--brain`
+    /// choice fails loudly instead of silently swapping brains).
+    fallback_brain: ?brain.Brain = null,
+    /// True when the fallback brain produced this turn's reply.
+    /// Set by runBrain, read by processText for the brain leg;
+    /// reset at the start of every turn.
+    used_fallback: bool = false,
+    /// The primary brain's error when the fallback answered, for
+    /// the brain_note. Null when the fallback was not used.
+    fallback_error: ?anyerror = null,
     asr: ?*runtime.Session = null,
     tts: ?*runtime.Session = null,
     cache: ?*cache.SmartCache = null,
@@ -642,6 +666,8 @@ pub const Conversation = struct {
     fn resetTurnState(self: *Conversation) void {
         self.cancel_requested.store(false, .release);
         self.interrupt_consumed = false;
+        self.used_fallback = false;
+        self.fallback_error = null;
         if (self.interrupt_text_owned) |t| {
             self.alloc.free(t);
             self.interrupt_text_owned = null;
@@ -866,13 +892,49 @@ const TtsStreamCtx = struct {
     /// `reply_buf` for the caller to keep. `system_prompt` is the
     /// resolved system prompt for this turn, passed separately so
     /// a structured brain can send it as a `system` message.
+    /// When the primary brain errors (anything but Cancelled) and
+    /// a fallback brain is set, the turn is retried on the
+    /// fallback and `used_fallback`/`fallback_error` record it
+    /// for the result's brain leg. A sentence already spoken from
+    /// the primary's partial stream is not un-spoken — only the
+    /// recorded reply text and history come from the fallback.
     fn runBrain(self: *Conversation, prompt: []const u8, system_prompt: []const u8) ![]const u8 {
+        return self.runBrainOn(self.brain, prompt, system_prompt) catch |err| {
+            if (err == error.Cancelled) return err;
+            const fb = self.fallback_brain orelse return err;
+            self.used_fallback = true;
+            self.fallback_error = err;
+            return self.runBrainOn(fb, prompt, system_prompt);
+        };
+    }
+
+    /// Record which brain answered this turn on the result: the
+    /// primary brain (`.ran`), or the fallback (`.unavailable`
+    /// plus a note naming the primary's error) when the primary
+    /// failed mid-turn and the fallback answered instead.
+    fn finishBrainLeg(self: *Conversation, result: *TurnResult) !void {
+        if (!self.used_fallback) {
+            result.brain = .ran;
+            return;
+        }
+        result.brain = .unavailable;
+        if (self.fallback_error) |err| {
+            result.brain_note = try std.fmt.allocPrint(self.alloc, "brain failed ({t}) — answered from the local mock brain", .{err});
+        } else {
+            result.brain_note = try self.alloc.dupe(u8, "brain failed — answered from the local mock brain");
+        }
+    }
+
+    /// One brain call: stream `b`'s reply for `prompt`, speaking
+    /// its sentences as they arrive. Same contract as runBrain,
+    /// minus the fallback — runBrain is the only caller.
+    fn runBrainOn(self: *Conversation, b: brain.Brain, prompt: []const u8, system_prompt: []const u8) ![]const u8 {
         self.reply_buf.clearRetainingCapacity();
         self.chunker.deinit();
         self.chunker = SentenceChunker.init(self.alloc);
         self.streaming = true;
         defer self.streaming = false;
-        const returned = try self.brain.reply(
+        const returned = try b.reply(
             self.alloc,
             self.io,
             prompt,
@@ -967,7 +1029,7 @@ const TtsStreamCtx = struct {
             const partial = try self.alloc.dupe(u8, self.reply_buf.items);
             result.partial_reply = partial;
             result.barged_in = true;
-            result.brain = .ran;
+            try self.finishBrainLeg(&result);
             self.stats.barge_ins += 1;
             if (self.interrupt_text_owned) |it| {
                 result.interrupt_text = try self.alloc.dupe(u8, it);
@@ -986,7 +1048,7 @@ const TtsStreamCtx = struct {
                 try self.session.appendTurn(.assistant, follow);
                 self.alloc.free(result.reply);
                 result.reply = follow;
-                result.brain = .ran;
+                try self.finishBrainLeg(&result);
             }
             // The follow-up's sentences are queued too: drop what
             // never spoke (counted skipped) before the stats are read.
@@ -998,7 +1060,7 @@ const TtsStreamCtx = struct {
         try self.session.appendTurn(.assistant, reply);
         self.alloc.free(result.reply);
         result.reply = reply;
-        result.brain = .ran;
+        try self.finishBrainLeg(&result);
         // Wait for the queued sentences to finish speaking before
         // the turn's counters are read (Fix 1).
         self.drainTts();
@@ -1217,6 +1279,82 @@ test "text turn: mock brain replies, history grows, tts honestly skipped" {
     try std.testing.expectEqual(@as(u32, 3), result.sentences_skipped);
     try std.testing.expectEqual(@as(usize, 2), conv.session.turnCount());
     try std.testing.expectEqual(@as(u64, 1), conv.stats.turns);
+}
+
+/// A brain that always fails, for the fallback tests: stands in
+/// for an HTTP brain whose endpoint is down.
+const FailingBrain = struct {
+    err: anyerror = error.ConnectionRefused,
+
+    pub fn asBrain(self: *FailingBrain) brain.Brain {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = brain.Brain.VTable{
+        .reply = replyImpl,
+        .name = nameImpl,
+        .deinit = deinitImpl,
+    };
+
+    fn nameImpl(_: *anyopaque) []const u8 {
+        return "failing-test-brain";
+    }
+
+    fn deinitImpl(_: *anyopaque, _: std.mem.Allocator) void {}
+
+    fn replyImpl(
+        ptr: *anyopaque,
+        _: std.mem.Allocator,
+        _: std.Io,
+        _: []const u8,
+        _: ?[]const u8,
+        _: ?*const std.atomic.Value(bool),
+        _: *anyopaque,
+        _: brain.ChunkFn,
+    ) anyerror![]const u8 {
+        const self: *FailingBrain = @ptrCast(@alignCast(ptr));
+        return self.err;
+    }
+};
+
+test "fallback brain answers when the primary brain fails, honestly" {
+    const alloc = std.testing.allocator;
+    var failing = FailingBrain{};
+    var mock = brain.MockBrain{};
+    var conv = try Conversation.init(alloc, std.testing.io, failing.asBrain(), "v1", "en");
+    defer conv.deinit();
+    conv.fallback_brain = mock.asBrain();
+    var result = try conv.processText("hello");
+    defer result.deinit(alloc);
+    // The turn completed from the mock, and says so: the brain
+    // leg is unavailable and the note names the primary's error
+    // and the mock that answered instead.
+    try std.testing.expect(std.mem.indexOf(u8, result.reply, "Good to hear you") != null);
+    try std.testing.expect(result.brain == .unavailable);
+    try std.testing.expect(result.brain_note != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.brain_note.?, "local mock brain") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.brain_note.?, "ConnectionRefused") != null);
+}
+
+test "primary brain failure without a fallback fails the turn" {
+    const alloc = std.testing.allocator;
+    var failing = FailingBrain{};
+    var conv = try Conversation.init(alloc, std.testing.io, failing.asBrain(), "v1", "en");
+    defer conv.deinit();
+    try std.testing.expectError(error.ConnectionRefused, conv.processText("hello"));
+}
+
+test "primary brain success never touches the fallback" {
+    const alloc = std.testing.allocator;
+    var mock = brain.MockBrain{};
+    var conv = try Conversation.init(alloc, std.testing.io, mock.asBrain(), "v1", "en");
+    defer conv.deinit();
+    var other = brain.MockBrain{};
+    conv.fallback_brain = other.asBrain();
+    var result = try conv.processText("hello");
+    defer result.deinit(alloc);
+    try std.testing.expect(result.brain == .ran);
+    try std.testing.expect(result.brain_note == null);
 }
 
 test "empty text turn calls no brain" {
