@@ -2344,6 +2344,117 @@ test "integration: health answers immediately while an asr request runs" {
     try std.testing.expectEqual(@as(u16, 200), asr_status.load(.acquire));
 }
 
+/// One client thread for the concurrent-sessions test: creates a
+/// conversation, asks it, and posts a VAD request, recording the
+/// first failure (if any) for the test thread to assert on. Fields
+/// are written only by this client's thread and read only after
+/// its join, so no atomics are needed.
+const ConcurrentClientCtx = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    port: u16,
+    wav: []const u8,
+    err: ?anyerror = null,
+    /// Owned by the ctx (freed by the test thread after join).
+    id: ?[]const u8 = null,
+    ask_ok: bool = false,
+    vad_ok: bool = false,
+};
+
+fn concurrentSessionClient(ctx: *ConcurrentClientCtx) void {
+    concurrentSessionClientInner(ctx) catch |err| {
+        ctx.err = err;
+        return;
+    };
+}
+
+fn concurrentSessionClientInner(ctx: *ConcurrentClientCtx) !void {
+    const alloc = ctx.alloc;
+    const io = ctx.io;
+    // Create a conversation (201 with an id).
+    const create_payload = "{\"language\":\"en\"}";
+    const create_req = try std.fmt.allocPrint(alloc, "POST /v1/conversation HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ create_payload.len, create_payload });
+    defer alloc.free(create_req);
+    const cr = try testRequestRetry(alloc, io, ctx.port, create_req);
+    defer alloc.free(cr.body);
+    if (cr.status != 201) return error.CreateFailed;
+    const id_at = std.mem.indexOf(u8, cr.body, "\"id\":\"") orelse return error.NoId;
+    const id_start = id_at + 6;
+    const id_end = std.mem.indexOfScalarPos(u8, cr.body, id_start, '"') orelse return error.NoId;
+    const conv_id = try alloc.dupe(u8, cr.body[id_start..id_end]);
+    ctx.id = conv_id;
+    // Ask it (200 with the mock brain's greeting reply).
+    const ask_payload = "{\"text\":\"hello\"}";
+    const ask_req = try std.fmt.allocPrint(alloc, "POST /v1/conversation/{s}/ask HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ conv_id, ask_payload.len, ask_payload });
+    defer alloc.free(ask_req);
+    const ar = try testRequestRetry(alloc, io, ctx.port, ask_req);
+    defer alloc.free(ar.body);
+    if (ar.status != 200) return error.AskFailed;
+    if (std.mem.indexOf(u8, ar.body, "Good to hear you") == null) return error.AskReplyMismatch;
+    ctx.ask_ok = true;
+    // VAD on the shared clip (200 with a segments list).
+    const vad_header = try std.fmt.allocPrint(alloc, "POST /v1/infer?task=vad HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ctx.wav.len});
+    defer alloc.free(vad_header);
+    const vad_req = try alloc.alloc(u8, vad_header.len + ctx.wav.len);
+    defer alloc.free(vad_req);
+    @memcpy(vad_req[0..vad_header.len], vad_header);
+    @memcpy(vad_req[vad_header.len..], ctx.wav);
+    const vr = try testRequestRetry(alloc, io, ctx.port, vad_req);
+    defer alloc.free(vr.body);
+    if (vr.status != 200) return error.VadFailed;
+    if (std.mem.indexOf(u8, vr.body, "\"segments\"") == null) return error.VadNoSegments;
+    ctx.vad_ok = true;
+}
+
+test "integration: four concurrent sessions answer in parallel" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // No engine: create/ask use the mock brain and VAD is energy
+    // based, so no model is involved — this test proves the
+    // session machinery itself, not inference.
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, null, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // The demo voice clip, shared read-only by all four clients.
+    const wav = try std.Io.Dir.cwd().readFileAlloc(io, "assets/voices/demo-voice.wav", alloc, .limited(1 << 20));
+    defer alloc.free(wav);
+    var ctxs: [4]ConcurrentClientCtx = undefined;
+    for (&ctxs) |*c| c.* = .{ .alloc = alloc, .io = io, .port = port, .wav = wav };
+    var threads: [4]std.Thread = undefined;
+    for (&ctxs, 0..) |*c, i| threads[i] = try std.Thread.spawn(.{}, concurrentSessionClient, .{c});
+    for (&threads) |t| t.join();
+    for (&ctxs) |*c| {
+        try std.testing.expect(c.err == null);
+        try std.testing.expect(c.ask_ok);
+        try std.testing.expect(c.vad_ok);
+    }
+    // Each session's history holds its own ask (user + assistant),
+    // proving the four turns landed in the right sessions.
+    for (&ctxs) |*c| {
+        const id = c.id.?;
+        defer alloc.free(id);
+        const req = try std.fmt.allocPrint(alloc, "GET /v1/conversation/{s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{id});
+        defer alloc.free(req);
+        const gr = try testRequestRetry(alloc, io, port, req);
+        defer alloc.free(gr.body);
+        try std.testing.expectEqual(@as(u16, 200), gr.status);
+        try std.testing.expect(std.mem.indexOf(u8, gr.body, "\"role\":\"user\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, gr.body, "\"role\":\"assistant\"") != null);
+    }
+    // 4 creates + 4 asks + 4 VAD + 4 history reads + this metrics request.
+    const r = try testRequestRetry(alloc, io, port, "GET /v1/metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqual(@as(?u64, 17), totalRequestsIn(r.body));
+    // All four sessions exist, each with its own history (no
+    // eviction, no cross-talk between ids).
+    try std.testing.expectEqual(@as(usize, 4), server.sessions.count());
+}
+
 test "ensureAsr and ensureTts load failures are sticky" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
