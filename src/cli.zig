@@ -154,9 +154,11 @@ pub const ServeOpts = struct {
 };
 
 /// Which brain answers a `converse` turn. `mock` is the scripted
-/// local brain; `http` posts to an OpenAI-compatible endpoint
-/// (local/unauthenticated only — no Authorization header is sent,
-/// so no key is ever needed or used).
+/// local brain; `http` posts to an OpenAI-compatible endpoint.
+/// The key comes from the environment only (`SANDO_BRAIN_API_KEY`):
+/// when set, the brain sends `Authorization: Bearer <key>`; when
+/// unset, no header is sent (local Ollama). The key is never a
+/// CLI flag and never lives in the config file.
 pub const ConverseBrain = enum { mock, http };
 
 pub const ConverseOpts = struct {
@@ -191,6 +193,10 @@ pub fn resolveBrain(cfg: *const config.Config, cli_url: ?[]const u8, cli_model: 
     return .{
         .url = cli_url orelse cfg.brain.url,
         .model = cli_model orelse cfg.brain.model,
+        // The key rides through untouched: it is set from the
+        // environment at the call site, never from a CLI flag or
+        // the config file, and CLI url/model overrides never drop it.
+        .api_key = cfg.brain.api_key,
     };
 }
 
@@ -1656,8 +1662,9 @@ fn cmdLiveConverse(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, op
 
     var mock = brain.MockBrain{};
     var http_sender = brain.StdHttpSender{};
-    const brain_cfg = resolveBrain(&eng.cfg, null, null);
-    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, http_sender.asSender());
+    var brain_cfg = resolveBrain(&eng.cfg, null, null);
+    brain_cfg.api_key = oneapi.readBrainApiKey();
+    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, brain_cfg.api_key, http_sender.asSender());
     const brain_value: brain.Brain = switch (opts.brain) {
         .mock => mock.asBrain(),
         .http => http_brain.asBrain(),
@@ -2078,14 +2085,16 @@ fn cmdConverse(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: 
     var mock = brain.MockBrain{};
     var http_sender = brain.StdHttpSender{};
     // The brain server + model: CLI flags win, else [brain] config.
-    const brain_cfg = resolveBrain(&eng.cfg, opts.brain_url, opts.brain_model);
-    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, http_sender.asSender());
+    // The key comes from the environment only (SANDO_BRAIN_API_KEY).
+    var brain_cfg = resolveBrain(&eng.cfg, opts.brain_url, opts.brain_model);
+    brain_cfg.api_key = oneapi.readBrainApiKey();
+    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, brain_cfg.api_key, http_sender.asSender());
     const brain_value: brain.Brain = switch (opts.brain) {
         .mock => mock.asBrain(),
         .http => http_brain.asBrain(),
     };
     if (opts.brain == .http) {
-        try out.print("brain: http {s} model {s} (local/unauthenticated only, no key)\n", .{ brain_cfg.url, brain_cfg.model });
+        try out.print("brain: http {s} model {s} (api key: {s})\n", .{ brain_cfg.url, brain_cfg.model, if (brain_cfg.api_key != null) "set (SANDO_BRAIN_API_KEY)" else "unset — local endpoint only" });
     }
 
     // Pulse knowledge: the [pulse] config section (or its
@@ -2785,6 +2794,17 @@ test "resolveBrain and resolvePulse prefer CLI over config" {
     const d = resolveBrain(&cfg, null, null);
     try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1/chat/completions", d.url);
     try std.testing.expectEqualStrings("local", d.model);
+    // No key in the config: the brain key comes from the
+    // environment only (SANDO_BRAIN_API_KEY).
+    try std.testing.expect(d.api_key == null);
+    // A key set on the config (by the operator's environment, never
+    // the file) rides through, and CLI url/model overrides still
+    // win without dropping it.
+    cfg.brain.api_key = "env-key-123";
+    const k = resolveBrain(&cfg, "http://192.168.1.5:11434/v1/chat/completions", "sando-brain-7b");
+    try std.testing.expectEqualStrings("http://192.168.1.5:11434/v1/chat/completions", k.url);
+    try std.testing.expectEqualStrings("sando-brain-7b", k.model);
+    try std.testing.expectEqualStrings("env-key-123", k.api_key.?);
     const p = resolvePulse(&cfg, null, false);
     try std.testing.expectEqualStrings("http://127.0.0.1:9000", p.url);
     try std.testing.expect(p.enabled);

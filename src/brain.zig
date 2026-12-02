@@ -11,12 +11,14 @@
 //!   /v1/chat/completions`, `stream: true`, SSE `data:` deltas).
 //!   The HTTP sender is pluggable (`Sender`): the real one is
 //!   `StdHttpSender` (std.http over a real socket); tests use
-//!   `TestSender` (canned bytes) or a real loopback server. There
-//!   are NO API keys anywhere in this phase and none may be added:
-//!   `HttpBrain` sends no Authorization header, so it only talks to
-//!   a local or otherwise unauthenticated OpenAI-compatible
-//!   endpoint. A real cloud provider needs keys, which is a Phase 5
-//!   (or operator) concern, not this module's.
+//!   `TestSender` (canned bytes) or a real loopback server. The
+//!   brain key is environment-only (`SANDO_BRAIN_API_KEY`, read by
+//!   `oneapi.readBrainApiKey`): when set, `HttpBrain` sends
+//!   `Authorization: Bearer <key>`; when unset, no header is sent
+//!   and it only talks to a local or otherwise unauthenticated
+//!   OpenAI-compatible endpoint. The key never appears in a config
+//!   file (the parser rejects `api_key` under `[brain]`), a CLI
+//!   flag, a log line, or an error message.
 //! - `AgentBrain` — an in-process host callback. The host owns
 //!   cancellation and streaming: it may call `on_chunk` as it
 //!   produces text and returns the full reply.
@@ -320,6 +322,7 @@ pub const Sender = struct {
             io: std.Io,
             url: []const u8,
             body: []const u8,
+            api_key: ?[]const u8,
             bytes_ctx: *anyopaque,
             on_bytes: BytesFn,
         ) anyerror!void,
@@ -331,17 +334,19 @@ pub const Sender = struct {
         io: std.Io,
         url: []const u8,
         body: []const u8,
+        api_key: ?[]const u8,
         bytes_ctx: *anyopaque,
         on_bytes: BytesFn,
     ) anyerror!void {
-        return self.vtable.send(self.ptr, alloc, io, url, body, bytes_ctx, on_bytes);
+        return self.vtable.send(self.ptr, alloc, io, url, body, api_key, bytes_ctx, on_bytes);
     }
 };
 
 /// The real HTTP sender: `std.http.Client`, one POST, response body
-/// streamed through `on_bytes` as it arrives. No Authorization
-/// header is ever sent — this talks only to a local or otherwise
-/// unauthenticated OpenAI-compatible endpoint.
+/// streamed through `on_bytes` as it arrives. When `api_key` is
+/// set, it sends `Authorization: Bearer <key>`; when null, no
+/// Authorization header is sent — this talks only to a local or
+/// otherwise unauthenticated OpenAI-compatible endpoint.
 pub const StdHttpSender = struct {
     pub fn asSender(self: *StdHttpSender) Sender {
         return .{ .ptr = self, .vtable = &vtable };
@@ -355,17 +360,29 @@ pub const StdHttpSender = struct {
         io: std.Io,
         url: []const u8,
         body: []const u8,
+        api_key: ?[]const u8,
         bytes_ctx: *anyopaque,
         on_bytes: BytesFn,
     ) anyerror!void {
         const uri = try std.Uri.parse(url);
         var client = std.http.Client{ .allocator = alloc, .io = io };
         defer client.deinit();
+        // The header list is built at runtime so the Authorization
+        // header only exists when a key is set — never an empty
+        // `Bearer ` value, and the key is never logged.
+        var headers_buf: [3]std.http.Header = undefined;
+        headers_buf[0] = .{ .name = "Content-Type", .value = "application/json" };
+        headers_buf[1] = .{ .name = "Accept", .value = "text/event-stream" };
+        var n_headers: usize = 2;
+        var auth_buf: ?[]const u8 = null;
+        if (api_key) |k| {
+            auth_buf = try std.fmt.allocPrint(alloc, "Bearer {s}", .{k});
+            headers_buf[2] = .{ .name = "Authorization", .value = auth_buf.? };
+            n_headers = 3;
+        }
+        defer if (auth_buf) |a| alloc.free(a);
         var req = try client.request(.POST, uri, .{
-            .extra_headers = &.{
-                .{ .name = "Content-Type", .value = "application/json" },
-                .{ .name = "Accept", .value = "text/event-stream" },
-            },
+            .extra_headers = headers_buf[0..n_headers],
         });
         defer req.deinit();
         req.transfer_encoding = .{ .content_length = body.len };
@@ -505,14 +522,20 @@ pub fn buildChatRequest(alloc: std.mem.Allocator, model: []const u8, prompt: []c
 }
 
 /// OpenAI-compatible chat-completions brain over `sender`.
-/// `url` and `model` are borrowed (caller-owned).
+/// `url` and `model` are borrowed (caller-owned). `api_key` is the
+/// brain key from the environment only (`SANDO_BRAIN_API_KEY`);
+/// when set, the sender sends `Authorization: Bearer <key>`, and
+/// when null no Authorization header is sent. The key is never
+/// logged, never put in a config file, and never appears in an
+/// error message.
 pub const HttpBrain = struct {
     url: []const u8,
     model: []const u8,
+    api_key: ?[]const u8 = null,
     sender: Sender,
 
-    pub fn init(url: []const u8, model: []const u8, sender: Sender) HttpBrain {
-        return .{ .url = url, .model = model, .sender = sender };
+    pub fn init(url: []const u8, model: []const u8, api_key: ?[]const u8, sender: Sender) HttpBrain {
+        return .{ .url = url, .model = model, .api_key = api_key, .sender = sender };
     }
 
     pub fn asBrain(self: *HttpBrain) Brain {
@@ -551,7 +574,7 @@ pub const HttpBrain = struct {
         var parser = SseParser.init(alloc);
         defer parser.deinit();
         var ctx = SendCtx{ .parser = &parser, .collector = &collector, .cancel = cancel };
-        try self.sender.send(alloc, io, self.url, body, &ctx, httpBytesChunk);
+        try self.sender.send(alloc, io, self.url, body, self.api_key, &ctx, httpBytesChunk);
         try parser.finish(&collector, collectorChunk);
         return collector.toOwned();
     }
@@ -584,6 +607,8 @@ pub const TestSender = struct {
     url_seen: ?[]const u8 = null,
     body_seen: ?[]const u8 = null,
     body_alloc: ?std.mem.Allocator = null,
+    /// The brain API key the brain passed through (null = no key).
+    key_seen: ?[]const u8 = null,
 
     pub fn asSender(self: *TestSender) Sender {
         return .{ .ptr = self, .vtable = &vtable };
@@ -597,6 +622,7 @@ pub const TestSender = struct {
         io: std.Io,
         url: []const u8,
         body: []const u8,
+        api_key: ?[]const u8,
         bytes_ctx: *anyopaque,
         on_bytes: BytesFn,
     ) anyerror!void {
@@ -605,6 +631,7 @@ pub const TestSender = struct {
         self.url_seen = url;
         self.body_seen = try alloc.dupe(u8, body);
         self.body_alloc = alloc;
+        self.key_seen = api_key;
         for (self.chunks) |c| try on_bytes(bytes_ctx, c);
     }
 
@@ -743,7 +770,7 @@ test "http brain sends an openai-compatible request and streams the reply" {
         },
     };
     defer sender.deinit();
-    var http = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", sender.asSender());
+    var http = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", null, sender.asSender());
     const b = http.asBrain();
     try std.testing.expectEqualStrings("http", b.brainName());
 
@@ -761,6 +788,37 @@ test "http brain sends an openai-compatible request and streams the reply" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"role\":\"user\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "hello") != null);
+}
+
+test "http brain sends bearer key when set, omits it when unset" {
+    const alloc = std.testing.allocator;
+    const sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+
+    var sender = TestSender{ .chunks = &.{sse} };
+    defer sender.deinit();
+    var http = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", "test-key-123", sender.asSender());
+    const b = http.asBrain();
+    var collector = Collector.init(alloc, null, null);
+    defer collector.deinit();
+    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, &collector, collectorChunk);
+    defer alloc.free(reply);
+    try std.testing.expectEqualStrings("Hi", reply);
+    // The key reached the transport — and only the key, never
+    // anything else about it.
+    try std.testing.expectEqualStrings("test-key-123", sender.key_seen.?);
+
+    // No key: the transport sees null, so no Authorization header
+    // is sent and local Ollama keeps working.
+    var sender2 = TestSender{ .chunks = &.{sse} };
+    defer sender2.deinit();
+    var http2 = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", null, sender2.asSender());
+    const b2 = http2.asBrain();
+    var collector2 = Collector.init(alloc, null, null);
+    defer collector2.deinit();
+    const reply2 = try b2.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, &collector2, collectorChunk);
+    defer alloc.free(reply2);
+    try std.testing.expectEqualStrings("Hi", reply2);
+    try std.testing.expect(sender2.key_seen == null);
 }
 
 test "agent brain calls the host callback" {
@@ -794,6 +852,11 @@ test "agent brain calls the host callback" {
 const LoopbackState = struct {
     port: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
     ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The Authorization header the client sent, if any (copied
+    /// out of the request head so the test can assert on it).
+    auth_buf: [512]u8 = undefined,
+    auth_len: usize = 0,
+    auth_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
 fn loopbackServerThread(state: *LoopbackState, io: std.Io) void {
@@ -817,6 +880,17 @@ fn loopbackServerThread(state: *LoopbackState, io: std.Io) void {
     var writer = stream.writer(io, &out_buf);
     var http_server = std.http.Server.init(&reader.interface, &writer.interface);
     var req = http_server.receiveHead() catch return;
+    // Record the Authorization header (if any) before responding —
+    // the value is borrowed from the head buffer, so copy it.
+    var hit = req.iterateHeaders();
+    while (hit.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            const n = @min(h.value.len, state.auth_buf.len);
+            @memcpy(state.auth_buf[0..n], h.value[0..n]);
+            state.auth_len = n;
+            state.auth_seen.store(true, .release);
+        }
+    }
     // `respond` discards the request body itself when the
     // connection is reused — no manual drain needed.
     const sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n";
@@ -844,11 +918,42 @@ test "http brain streams from a real local server" {
     defer alloc.free(url);
 
     var sender = StdHttpSender{};
-    var http = HttpBrain.init(url, "local-model", sender.asSender());
+    var http = HttpBrain.init(url, "local-model", null, sender.asSender());
     const b = http.asBrain();
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
     const reply = try b.reply(alloc, io, "User: hello\nAssistant:", null, &collector, collectorChunk);
     defer alloc.free(reply);
     try std.testing.expectEqualStrings("Hello", reply);
+    // No key set: no Authorization header reached the server.
+    try std.testing.expect(!state.auth_seen.load(.acquire));
+}
+
+test "http brain sends bearer header over the real sender" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var state = LoopbackState{};
+    const t = try std.Thread.spawn(.{}, loopbackServerThread, .{ &state, io });
+    _ = t;
+
+    var waited: u32 = 0;
+    while (!state.ready.load(.acquire)) : (waited += 1) {
+        if (waited > 50_000_000) return error.TestFailed;
+    }
+    const port = state.port.load(.acquire);
+    const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1/chat/completions", .{port});
+    defer alloc.free(url);
+
+    var sender = StdHttpSender{};
+    var http = HttpBrain.init(url, "local-model", "test-key-abc", sender.asSender());
+    const b = http.asBrain();
+    var collector = Collector.init(alloc, null, null);
+    defer collector.deinit();
+    const reply = try b.reply(alloc, io, "User: hello\nAssistant:", null, &collector, collectorChunk);
+    defer alloc.free(reply);
+    try std.testing.expectEqualStrings("Hello", reply);
+    // The real sender put the key on the wire as a Bearer header —
+    // and nothing else about the key leaks into the reply.
+    try std.testing.expect(state.auth_seen.load(.acquire));
+    try std.testing.expectEqualStrings("Bearer test-key-abc", state.auth_buf[0..state.auth_len]);
 }

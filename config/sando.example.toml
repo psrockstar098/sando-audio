@@ -62,7 +62,9 @@ system_prompt = "You are Sando. Talk like a real person, not like a voice assist
 # The brain model path. The engine does not run LLM weights itself —
 # the brain lives behind an OpenAI-compatible server (Ollama by
 # default). Set the server and model here; the --brain-url and
-# --brain-model flags override these two lines for one run.
+# --brain-model flags override these two lines for one run. The key
+# is NOT here: when the endpoint needs one, set SANDO_BRAIN_API_KEY
+# in the environment (the parser rejects api_key in this file).
 [brain]
 url = "http://127.0.0.1:11434/v1/chat/completions"
 model = "local"

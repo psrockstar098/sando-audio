@@ -61,9 +61,14 @@ pub const ModelEntry = struct {
 /// itself (audio.cpp is audio models only) — the brain lives
 /// behind an OpenAI-compatible server (Ollama by default), and
 /// this section says which server and which model to ask for.
+/// `api_key` is NOT a config-file key: it is filled in from the
+/// environment only (`SANDO_BRAIN_API_KEY`) at the call site that
+/// builds the brain, and the parser rejects `api_key` under
+/// `[brain]` — a key must never sit in a file.
 pub const BrainConfig = struct {
     url: []const u8 = "http://127.0.0.1:11434/v1/chat/completions",
     model: []const u8 = "local",
+    api_key: ?[]const u8 = null,
 };
 
 /// Sando Pulse, the knowledge side. The engine asks Pulse for
@@ -389,6 +394,9 @@ pub const example_config =
     \\# itself — the brain lives behind an OpenAI-compatible server
     \\# (Ollama by default). Set the server and model here; the
     \\# --brain-url / --brain-model flags override these two lines.
+    \\# The key is NOT here: when the endpoint needs one, set
+    \\# SANDO_BRAIN_API_KEY in the environment; the parser rejects
+    \\# api_key in this file.
     \\[brain]
     \\url = "http://127.0.0.1:11434/v1/chat/completions"
     \\model = "local"
@@ -661,6 +669,21 @@ test "brain and pulse reject bad urls and unknown keys" {
         \\
     ;
     try std.testing.expectError(error.UnknownKey, parse(alloc, bad_key));
+
+    // A key in the config file is refused too: the brain key comes
+    // from SANDO_BRAIN_API_KEY only, never from a file.
+    const key_in_file =
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[brain]
+        \\api_key = "sk-do-not-put-keys-here"
+        \\
+    ;
+    try std.testing.expectError(error.UnknownKey, parse(alloc, key_in_file));
 
     const bad_section =
         \\[runtime]

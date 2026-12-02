@@ -122,6 +122,19 @@ pub fn readApiKey() ?[]const u8 {
     return key;
 }
 
+/// The brain key, from the environment only
+/// (`SANDO_BRAIN_API_KEY`). Same rules as `readApiKey`: never
+/// read from a file, never a CLI flag, never logged, never given
+/// a default. Returns null when unset — the brain then talks to
+/// its endpoint without an Authorization header (local Ollama).
+/// The returned slice is borrowed from the process environment.
+pub fn readBrainApiKey() ?[]const u8 {
+    const raw = std.c.getenv("SANDO_BRAIN_API_KEY") orelse return null;
+    const key = std.mem.span(raw);
+    if (key.len == 0) return null;
+    return key;
+}
+
 /// Compare a presented `Authorization: Bearer <key>` header value
 /// against the configured key. Timing-safe enough for a dev server:
 /// a fixed-length comparison with no early exit on the value.
