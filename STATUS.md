@@ -25,6 +25,17 @@ Builder's live numbers, also recorded: warmed ASR 1,112 ms; ModelHub
 install (300 MB, 201) + remove (200); all four SDK examples run green
 against the live server (C, JS, Python, Zig).
 
+## What we need next (2026-12-02)
+
+- **A real brain.** Live `converse` still uses a mock brain. Any model
+  can be used now — the fine-tuned Koloqua LoRA is not ready yet, and
+  swapping it in later is a config change, not a rebuild.
+- **Real tests:** live-mic end-to-end on a machine with a mic and RAM;
+  a real conversation with a real brain; a Koloqua conversation test;
+  a listen test of the stock TTS voice.
+- **Own stack only.** No LiveKit, Pipecat, Haru-4B, or any other
+  external framework as an extension.
+
 ## Continuous integration — LIVE 2026-11-15
 
 `.github/workflows/ci.yml` (commit `f9f9a11`, created through the

@@ -6,8 +6,9 @@ comes from a brain you plug in (any LLM or agent); the engine is the
 voice. It is not a chatbot, a virtual assistant, or an app. It is the
 part that talks.
 
-Engineered in Zig, Liberia-first (Liberian English + Koloqua P0). This
-repository is the Zig orchestration/runtime layer over
+Engineered in Zig. It speaks Liberian English and Koloqua, and any
+language its models support. This repository is the Zig
+orchestration/runtime layer over
 [audio.cpp](https://github.com/0xShug0/audio.cpp) via its public C ABI.
 
 All 5 phases of the roadmap are complete (see [STATUS.md](STATUS.md)):
@@ -55,6 +56,20 @@ the per-item checklist with exact verification results.
   below
 - Library `libsando.a` + CLI `sando-audio` + C API (26 exports) +
   sample plugin
+
+## What we need next
+
+- **A real brain.** `converse` still answers through a mock brain. Any
+  model can be plugged in now — stock Qwen3-TTS base, Moonshine or
+  Whisper for hearing, any LLM as the brain. The fine-tuned Koloqua
+  voice swaps in later as a config change, not a rebuild.
+- **Real tests, on a machine with a mic and RAM:** a live-mic
+  end-to-end test (speak, get a spoken reply, measure the full loop);
+  a real conversation test with a real brain; a Koloqua conversation
+  test (speak Koloqua, get Koloqua back); a listen test of the stock
+  TTS voice.
+- **Own stack only.** No LiveKit, Pipecat, Haru-4B, or any other
+  external framework as an extension.
 
 ## Build
 
