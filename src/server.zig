@@ -137,6 +137,15 @@ pub const Server = struct {
     asr: ?runtime.Session = null,
     asr_failed: bool = false,
     asr_error: []const u8 = "",
+    tts: ?runtime.Session = null,
+    tts_failed: bool = false,
+    tts_error: []const u8 = "",
+    /// Decoded speaker reference clip, loaded once with the TTS
+    /// session instead of re-read from disk on every request.
+    tts_ref_wav: ?audio.WavData = null,
+    /// Full TTS loads performed (model + session + reference clip).
+    /// A second request reuses them, so this stays 1.
+    tts_loads: u64 = 0,
     listener_open: bool = true,
     stop: std.atomic.Value(bool) = .init(false),
 
@@ -177,6 +186,8 @@ pub const Server = struct {
         self.sessions.deinit();
         self.session_order.deinit(self.alloc);
         if (self.asr) |*s| s.deinit(self.alloc);
+        if (self.tts) |*s| s.deinit(self.alloc);
+        if (self.tts_ref_wav) |*w| w.deinit(self.alloc);
         if (self.vocab) |*v| v.deinit();
         if (self.eng) |*e| e.deinit();
         self.metrics.deinit();
@@ -808,6 +819,41 @@ pub const Server = struct {
         return &self.asr.?;
     }
 
+    /// TTS twin of ensureAsr: the model, its session, and the decoded
+    /// speaker reference clip are loaded once and kept alive across
+    /// requests. Before this, handleInferTts re-loaded the 1.9 GB
+    /// model, created a session, and re-read the reference WAV on
+    /// every single request.
+    fn ensureTts(self: *Server) !*runtime.Session {
+        if (self.tts) |*s| return s;
+        if (self.tts_failed) return error.TtsUnavailable;
+        if (self.eng == null) {
+            self.tts_failed = true;
+            self.tts_error = "no engine configured";
+            return error.TtsUnavailable;
+        }
+        const eng = &self.eng.?;
+        eng.loadModelsForTask(.tts) catch |err| {
+            self.tts_failed = true;
+            self.tts_error = @errorName(err);
+            return error.TtsUnavailable;
+        };
+        const model = pickModel(&eng.cfg, null, .tts) orelse {
+            self.tts_failed = true;
+            self.tts_error = "no tts model in config";
+            return error.TtsUnavailable;
+        };
+        const session = eng.createSession(model.name, .tts, .offline) catch |err| {
+            self.tts_failed = true;
+            self.tts_error = @errorName(err);
+            return error.TtsUnavailable;
+        };
+        self.tts = session;
+        self.tts_ref_wav = runtime.loadReferenceWav(self.alloc, self.io, model.reference_wav);
+        self.tts_loads += 1;
+        return &self.tts.?;
+    }
+
     fn handleInfer(self: *Server, alloc: std.mem.Allocator, req: *std.http.Server.Request, raw_target: []const u8) !void {
         const task = queryValue(raw_target, "task") orelse "asr";
         if (std.mem.eql(u8, task, "vad")) return self.handleInferVad(alloc, req);
@@ -931,13 +977,11 @@ pub const Server = struct {
             const msg = try std.fmt.allocPrint(alloc, "cannot load tts model {s} ({t})", .{ tts_model.name, err });
             return self.respondError(alloc, req, .tts_unavailable, msg);
         };
-        var tts_session = eng.createSession(tts_model.name, .tts, .offline) catch |err| {
-            const msg = try std.fmt.allocPrint(alloc, "cannot create tts session ({t})", .{err});
+        const tts_session = self.ensureTts() catch {
+            const msg = try std.fmt.allocPrint(alloc, "TTS unavailable: {s}", .{self.tts_error});
             return self.respondError(alloc, req, .tts_unavailable, msg);
         };
-        defer tts_session.deinit(alloc);
-        var ref_wav = runtime.loadReferenceWav(alloc, self.io, tts_model.reference_wav);
-        defer if (ref_wav) |*w| w.deinit(alloc);
+        const ref_wav = self.tts_ref_wav;
         const request = runtime.Request{
             .task = .tts,
             .mode = .offline,
@@ -1278,6 +1322,97 @@ test "integration: auth enforced when a key is configured" {
     // The WebUI itself stays public (it has its own key box).
     {
         const r = try testRequestRetry(alloc, io, port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+    }
+}
+
+test "integration: tts model and session reused across requests" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // Gate: needs the real 1.9 GB TTS model on disk and enough free
+    // RAM to load it. On the small dev VM this skips honestly (the
+    // live check runs on the 16 GB CI runner); a missing model file
+    // skips the same way on a fresh checkout.
+    const tts_path = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf";
+    const size = models.fileSize(io, tts_path) catch return error.SkipZigTest;
+    switch (oneapi.FitCheck.check(alloc, io, size)) {
+        .too_big => return error.SkipZigTest,
+        .unknown, .fits => {},
+    }
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "qwen3-tts-0.6b"
+        \\kind = "tts"
+        \\file = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf"
+        \\voice = "liberian-voice-01"
+        \\reference_wav = "assets/voices/demo-voice.wav"
+        \\reference_text = "Hello, this is Sando, your Liberian voice. I can hear you, and I can speak."
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    // Two consecutive TTS requests: both must synthesize, and the
+    // second must reuse the loaded model, session, and reference
+    // clip instead of loading them again.
+    for (0..2) |_| {
+        const r = try testRequestRetry(alloc, io, port, "POST /v1/infer?task=tts&text=hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(r.body.len > 44);
+        try std.testing.expect(std.mem.eql(u8, r.body[0..4], "RIFF"));
+    }
+    try std.testing.expectEqual(@as(u64, 1), server.eng.?.rt.loads);
+    try std.testing.expectEqual(@as(u64, 1), server.tts_loads);
+}
+
+test "integration: tts with a missing model fails 503 twice, server stays healthy" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "qwen3-tts-0.6b"
+        \\kind = "tts"
+        \\file = "models/does-not-exist-tts.gguf"
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    for (0..2) |_| {
+        const r = try testRequestRetry(alloc, io, port, "POST /v1/infer?task=tts&text=hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 503), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"code\":\"tts_unavailable\"") != null);
+    }
+    {
+        const r = try testRequestRetry(alloc, io, port, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         defer alloc.free(r.body);
         try std.testing.expectEqual(@as(u16, 200), r.status);
     }

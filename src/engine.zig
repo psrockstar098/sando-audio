@@ -168,6 +168,12 @@ pub const Engine = struct {
 
     /// Register one model and load its weights. `config_id`/`weight_id`
     /// are optional audio.cpp model-spec identifiers.
+    ///
+    /// Reuse: when the model is already loaded under this name, from
+    /// the same file, and still present in the runtime, the weights
+    /// are NOT re-read — only last-used is refreshed. Without this,
+    /// every TTS request re-loaded the 1.9 GB GGUF (fetchPut +
+    /// deinit of the old model) on top of creating a new session.
     pub fn loadModel(
         self: *Engine,
         name: []const u8,
@@ -175,7 +181,11 @@ pub const Engine = struct {
         path: []const u8,
     ) !void {
         const size = models.fileSize(self.io, path) catch 0;
-        _ = try self.registry.register(name, kind, path, size);
+        const rec = try self.registry.register(name, kind, path, size);
+        if (rec.loaded and std.mem.eql(u8, rec.path, path) and self.rt.model(name) != null) {
+            try self.registry.touch(self.io, name);
+            return;
+        }
         // config_id/weight_id are NUL-terminated only for the load
         // call; freed immediately afterwards (block-scoped defer).
         const entry = self.cfg.findModel(name);
@@ -343,6 +353,42 @@ test "reload accepts flag-only changes, refuses shape changes" {
     );
     try std.testing.expect(!engine.canReload(&changed));
     try std.testing.expectError(error.ConfigReloadRequiresRestart, engine.reloadConfig(changed));
+}
+
+test "loadModel reuses an already-loaded model instead of reloading it" {
+    const alloc = std.testing.allocator;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\
+    );
+    var engine = try Engine.init(alloc, std.testing.io, cfg);
+    defer engine.deinit();
+    if (!audiocpp.has_link) {
+        try std.testing.expectError(error.AudioCppNotLinked, engine.loadModel("moonshine-small", .stt, path));
+        return;
+    }
+    // A checkout without downloaded models cannot exercise reuse.
+    _ = models.fileSize(std.testing.io, path) catch return error.SkipZigTest;
+    try engine.loadModel("moonshine-small", .stt, path);
+    try std.testing.expectEqual(@as(u64, 1), engine.rt.loads);
+    try std.testing.expect(engine.registry.lookup("moonshine-small").?.loaded);
+    const used_before = engine.registry.lookup("moonshine-small").?.last_used_ms;
+    // Second load of the same file: no second runtime load, only a
+    // last-used refresh.
+    try engine.loadModel("moonshine-small", .stt, path);
+    try std.testing.expectEqual(@as(u64, 1), engine.rt.loads);
+    try std.testing.expect(engine.rt.model("moonshine-small") != null);
+    try std.testing.expect(engine.registry.lookup("moonshine-small").?.last_used_ms >= used_before);
 }
 
 test "lazy loading: asr run succeeds when the tts model file is missing" {

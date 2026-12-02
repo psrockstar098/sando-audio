@@ -237,6 +237,9 @@ pub const Runtime = struct {
     registry: ?audiocpp.Registry = null,
     models: std.StringHashMap(audiocpp.Model),
     key_arena: std.heap.ArenaAllocator,
+    /// Successful model loads. Reuse (Engine.loadModel skipping an
+    /// already-loaded model) never increments this.
+    loads: u64 = 0,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io) !Runtime {
         var rt = Runtime{
@@ -306,6 +309,7 @@ pub const Runtime = struct {
             var old_model = old.value;
             old_model.deinit();
         }
+        self.loads += 1;
     }
 
     pub fn model(self: *Runtime, name: []const u8) ?*audiocpp.Model {

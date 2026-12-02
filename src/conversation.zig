@@ -28,6 +28,7 @@
 //! after `reply` returns.
 
 const std = @import("std");
+const audio = @import("audio.zig");
 const brain = @import("brain.zig");
 const cache = @import("cache.zig");
 const lang = @import("language.zig");
@@ -355,6 +356,14 @@ pub const Conversation = struct {
     asr: ?*runtime.Session = null,
     tts: ?*runtime.Session = null,
     cache: ?*cache.SmartCache = null,
+    /// Speaker reference clip, decoded once per conversation
+    /// (loadRefWavOnce) instead of re-read from disk on every
+    /// sentence. Null after a load that found no clip.
+    ref_wav: ?audio.WavData = null,
+    ref_wav_loaded: bool = false,
+    /// Reference-clip load attempts (1 per conversation when the
+    /// cache works, however many sentences speak).
+    ref_wav_loads: u32 = 0,
     /// Optional Pulse client for knowledge. Borrowed (the caller
     /// owns it); null = no Pulse integration for this
     /// conversation. When set and enabled, a turn that asks
@@ -403,8 +412,20 @@ pub const Conversation = struct {
         self.chunker.deinit();
         self.reply_buf.deinit(self.alloc);
         if (self.interrupt_text_owned) |t| self.alloc.free(t);
+        if (self.ref_wav) |*w| w.deinit(self.alloc);
         self.session.deinit();
         self.* = undefined;
+    }
+
+    /// Load the speaker reference clip once and keep the decoded
+    /// samples for the whole conversation. A miss (no path, or an
+    /// unreadable file) is cached too, so a missing clip costs one
+    /// failed read per conversation, not one per sentence.
+    fn loadRefWavOnce(self: *Conversation) void {
+        if (self.ref_wav_loaded) return;
+        self.ref_wav_loaded = true;
+        self.ref_wav_loads += 1;
+        self.ref_wav = runtime.loadReferenceWav(self.alloc, self.io, self.session.reference_wav);
     }
 
     /// Turn-taking decision: ReflexEngine's turn-end probability
@@ -479,8 +500,8 @@ pub const Conversation = struct {
             self.turn_skipped += 1;
             return;
         };
-        var ref_wav = runtime.loadReferenceWav(self.alloc, self.io, self.session.reference_wav);
-        defer if (ref_wav) |*w| w.deinit(self.alloc);
+        self.loadRefWavOnce();
+        const ref_wav = self.ref_wav;
         const req = runtime.Request{
             .task = .tts,
             .mode = .offline,
@@ -1101,4 +1122,29 @@ test "text turn skips pulse when disabled or not a question" {
     defer result2.deinit(alloc);
     try std.testing.expect(result2.pulse == .skipped);
     try std.testing.expect(sender2.url_seen == null);
+}
+
+test "reference clip loads once per conversation, not once per sentence" {
+    const alloc = std.testing.allocator;
+    var mock = brain.MockBrain{};
+    var conv = try Conversation.init(alloc, std.testing.io, mock.asBrain(), "v1", "en");
+    defer conv.deinit();
+    conv.session.reference_wav = "assets/voices/demo-voice.wav";
+    try std.testing.expectEqual(@as(u32, 0), conv.ref_wav_loads);
+    conv.loadRefWavOnce();
+    try std.testing.expectEqual(@as(u32, 1), conv.ref_wav_loads);
+    try std.testing.expect(conv.ref_wav != null);
+    const first = conv.ref_wav.?.samples.ptr;
+    conv.loadRefWavOnce();
+    try std.testing.expectEqual(@as(u32, 1), conv.ref_wav_loads);
+    try std.testing.expectEqual(first, conv.ref_wav.?.samples.ptr);
+
+    // A missing clip still loads only once (the miss is cached too).
+    var conv2 = try Conversation.init(alloc, std.testing.io, mock.asBrain(), "v1", "en");
+    defer conv2.deinit();
+    conv2.session.reference_wav = "assets/voices/does-not-exist.wav";
+    conv2.loadRefWavOnce();
+    conv2.loadRefWavOnce();
+    try std.testing.expectEqual(@as(u32, 1), conv2.ref_wav_loads);
+    try std.testing.expect(conv2.ref_wav == null);
 }
