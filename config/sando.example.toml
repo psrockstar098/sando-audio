@@ -61,13 +61,24 @@ system_prompt = "You are Sando. Talk like a real person, not like a voice assist
 
 # The brain model path. The engine does not run LLM weights itself —
 # the brain lives behind an OpenAI-compatible server (Ollama by
-# default). Set the server and model here; the --brain-url and
-# --brain-model flags override these two lines for one run. The key
-# is NOT here: when the endpoint needs one, set SANDO_BRAIN_API_KEY
-# in the environment (the parser rejects api_key in this file).
+# default). Set the server, model, and sampling here; the
+# --brain-url, --brain-model, --brain-temperature, and
+# --brain-max-tokens flags override them for one run.
+# temperature is 0–2 (default 0.7). max_tokens is optional: when
+# set it is sent in the request body, when unset (commented out
+# below) it is omitted so the server default applies.
+# The key is NOT here: when the endpoint needs one, set
+# SANDO_BRAIN_API_KEY in the environment, or drop it in a .env
+# file in the run directory (real environment wins over .env).
+# The parser rejects api_key in this file.
+# OpenAI example (key via environment/.env only):
+#   url = "https://api.openai.com/v1/chat/completions"
+#   model = "gpt-4o-mini"
 [brain]
 url = "http://127.0.0.1:11434/v1/chat/completions"
 model = "local"
+temperature = 0.7
+# max_tokens = 256
 
 # Sando Pulse, the knowledge side. On out of the box: when a turn
 # needs knowledge, the engine asks Pulse first and the answer rides

@@ -71,6 +71,7 @@ pub const usage =
     \\  sando-audio vad [--config path] [--model name] [--wav in.wav]
     \\  sando-audio converse [--config path] [--wav turn.wav ...] [--interrupt in.wav]
     \\                   [--brain mock|http] [--brain-url url] [--brain-model name]
+    \\                   [--brain-temperature 0.7] [--brain-max-tokens n]
     \\                   [--pulse-url url] [--no-pulse]
     \\                   [--voice name] [--language en] [--cache] [--out-dir dir]
     \\  sando-audio talk <text> [--language en] [--voice name] [--correct wrong=right ...]
@@ -174,6 +175,10 @@ pub const ConverseOpts = struct {
     /// default) is used. CLI wins over config when given.
     brain_url: ?[]const u8 = null,
     brain_model: ?[]const u8 = null,
+    /// One-run sampling overrides for the [brain] config section.
+    /// Null = the config value (or its default: 0.7 / unset).
+    brain_temperature: ?f32 = null,
+    brain_max_tokens: ?u32 = null,
     /// CLI override for the [pulse] config section: a different
     /// Pulse server for this run. Null = the config value.
     pulse_url: ?[]const u8 = null,
@@ -189,10 +194,12 @@ pub const ConverseOpts = struct {
 /// Resolve the brain server + model for a `converse` run: the CLI
 /// flags win when given, otherwise the [brain] config section (or
 /// its defaults). Pure — unit-tested, no I/O.
-pub fn resolveBrain(cfg: *const config.Config, cli_url: ?[]const u8, cli_model: ?[]const u8) config.BrainConfig {
+pub fn resolveBrain(cfg: *const config.Config, cli_url: ?[]const u8, cli_model: ?[]const u8, cli_temperature: ?f32, cli_max_tokens: ?u32) config.BrainConfig {
     return .{
         .url = cli_url orelse cfg.brain.url,
         .model = cli_model orelse cfg.brain.model,
+        .temperature = cli_temperature orelse cfg.brain.temperature,
+        .max_tokens = cli_max_tokens orelse cfg.brain.max_tokens,
         // The key rides through untouched: it is set from the
         // environment at the call site, never from a CLI flag or
         // the config file, and CLI url/model overrides never drop it.
@@ -566,6 +573,16 @@ pub fn parseArgs(alloc: std.mem.Allocator, args: []const []const u8) ParseError!
             } else if (i + 1 < args.len and std.mem.eql(u8, a, "--brain-model")) {
                 opts.brain_model = args[i + 1];
                 i += 1;
+            } else if (i + 1 < args.len and std.mem.eql(u8, a, "--brain-temperature")) {
+                const t = std.fmt.parseFloat(f32, args[i + 1]) catch return error.Usage;
+                config.validateBrainSettings(t, null) catch return error.Usage;
+                opts.brain_temperature = t;
+                i += 1;
+            } else if (i + 1 < args.len and std.mem.eql(u8, a, "--brain-max-tokens")) {
+                const mt = std.fmt.parseInt(u32, args[i + 1], 10) catch return error.Usage;
+                config.validateBrainSettings(null, mt) catch return error.Usage;
+                opts.brain_max_tokens = mt;
+                i += 1;
             } else if (i + 1 < args.len and std.mem.eql(u8, a, "--pulse-url")) {
                 opts.pulse_url = args[i + 1];
                 i += 1;
@@ -748,6 +765,14 @@ pub fn run(init: std.process.Init) u8 {
     _ = init.arena;
     const alloc = std.heap.smp_allocator;
     const io = init.io;
+
+    // A `.env` file in the run directory fills the process
+    // environment (SANDO_API_KEY, SANDO_BRAIN_API_KEY, ...):
+    // real environment wins, a missing file is fine. Loaded
+    // before any key is read, so every subcommand sees it.
+    oneapi.loadDotEnv(alloc, io) catch |err| {
+        std.debug.print("warning: .env not loaded ({t}); continuing\n", .{err});
+    };
 
     var argv: std.ArrayList([]const u8) = .empty;
     var it = std.process.Args.iterate(init.minimal.args);
@@ -1662,9 +1687,9 @@ fn cmdLiveConverse(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, op
 
     var mock = brain.MockBrain{};
     var http_sender = brain.StdHttpSender{};
-    var brain_cfg = resolveBrain(&eng.cfg, null, null);
+    var brain_cfg = resolveBrain(&eng.cfg, null, null, null, null);
     brain_cfg.api_key = oneapi.readBrainApiKey();
-    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, brain_cfg.api_key, http_sender.asSender());
+    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, brain_cfg.api_key, brain_cfg.temperature, brain_cfg.max_tokens, http_sender.asSender());
     const brain_value: brain.Brain = switch (opts.brain) {
         .mock => mock.asBrain(),
         .http => http_brain.asBrain(),
@@ -2086,15 +2111,19 @@ fn cmdConverse(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: 
     var http_sender = brain.StdHttpSender{};
     // The brain server + model: CLI flags win, else [brain] config.
     // The key comes from the environment only (SANDO_BRAIN_API_KEY).
-    var brain_cfg = resolveBrain(&eng.cfg, opts.brain_url, opts.brain_model);
+    var brain_cfg = resolveBrain(&eng.cfg, opts.brain_url, opts.brain_model, opts.brain_temperature, opts.brain_max_tokens);
     brain_cfg.api_key = oneapi.readBrainApiKey();
-    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, brain_cfg.api_key, http_sender.asSender());
+    var http_brain = brain.HttpBrain.init(brain_cfg.url, brain_cfg.model, brain_cfg.api_key, brain_cfg.temperature, brain_cfg.max_tokens, http_sender.asSender());
     const brain_value: brain.Brain = switch (opts.brain) {
         .mock => mock.asBrain(),
         .http => http_brain.asBrain(),
     };
     if (opts.brain == .http) {
-        try out.print("brain: http {s} model {s} (api key: {s})\n", .{ brain_cfg.url, brain_cfg.model, if (brain_cfg.api_key != null) "set (SANDO_BRAIN_API_KEY)" else "unset — local endpoint only" });
+        if (brain_cfg.max_tokens) |mt| {
+            try out.print("brain: http {s} model {s} temperature {d} max_tokens {d} (api key: {s})\n", .{ brain_cfg.url, brain_cfg.model, brain_cfg.temperature, mt, if (brain_cfg.api_key != null) "set (SANDO_BRAIN_API_KEY)" else "unset — local endpoint only" });
+        } else {
+            try out.print("brain: http {s} model {s} temperature {d} max_tokens unset (api key: {s})\n", .{ brain_cfg.url, brain_cfg.model, brain_cfg.temperature, if (brain_cfg.api_key != null) "set (SANDO_BRAIN_API_KEY)" else "unset — local endpoint only" });
+        }
     }
 
     // Pulse knowledge: the [pulse] config section (or its
@@ -2745,6 +2774,10 @@ test "parseArgs accepts converse with repeatable --wav" {
         "http://127.0.0.1:11434/v1/chat/completions",
         "--brain-model",
         "local",
+        "--brain-temperature",
+        "0.3",
+        "--brain-max-tokens",
+        "50",
         "--voice",
         "v1",
         "--language",
@@ -2761,6 +2794,8 @@ test "parseArgs accepts converse with repeatable --wav" {
     try std.testing.expect(c.converse.brain == .http);
     try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1/chat/completions", c.converse.brain_url.?);
     try std.testing.expectEqualStrings("local", c.converse.brain_model.?);
+    try std.testing.expectEqual(@as(?f32, 0.3), c.converse.brain_temperature);
+    try std.testing.expectEqual(@as(?u32, 50), c.converse.brain_max_tokens);
     try std.testing.expectEqualStrings("v1", c.converse.voice);
     try std.testing.expectEqualStrings("kq", c.converse.language);
     try std.testing.expect(c.converse.cache);
@@ -2774,8 +2809,25 @@ test "parseArgs accepts converse with repeatable --wav" {
     // No brain/pulse flags: the [brain]/[pulse] config sections rule.
     try std.testing.expect(defaults.converse.brain_url == null);
     try std.testing.expect(defaults.converse.brain_model == null);
+    try std.testing.expect(defaults.converse.brain_temperature == null);
+    try std.testing.expect(defaults.converse.brain_max_tokens == null);
     try std.testing.expect(defaults.converse.pulse_url == null);
     try std.testing.expect(!defaults.converse.no_pulse);
+}
+
+test "parseArgs rejects bad --brain-temperature and --brain-max-tokens" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "converse", "--wav", "a.wav", "--brain-temperature", "hot" }));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "converse", "--wav", "a.wav", "--brain-temperature", "2.5" }));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "converse", "--wav", "a.wav", "--brain-temperature", "-1" }));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "converse", "--wav", "a.wav", "--brain-max-tokens", "0" }));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "converse", "--wav", "a.wav", "--brain-max-tokens", "-5" }));
+    try std.testing.expectError(error.Usage, parseArgs(alloc, &.{ "converse", "--wav", "a.wav", "--brain-max-tokens", "lots" }));
+    // The edges parse.
+    const ok = try parseArgs(alloc, &.{ "converse", "--wav", "a.wav", "--brain-temperature", "0", "--brain-max-tokens", "1" });
+    defer alloc.free(ok.converse.wavs);
+    try std.testing.expectEqual(@as(?f32, 0), ok.converse.brain_temperature);
+    try std.testing.expectEqual(@as(?u32, 1), ok.converse.brain_max_tokens);
 }
 
 test "parseArgs accepts --pulse-url and --no-pulse" {
@@ -2791,9 +2843,11 @@ test "resolveBrain and resolvePulse prefer CLI over config" {
     var cfg = try config.parse(alloc, config.example_config);
     defer cfg.deinit();
     // Defaults: the example's [brain]/[pulse] sections.
-    const d = resolveBrain(&cfg, null, null);
+    const d = resolveBrain(&cfg, null, null, null, null);
     try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1/chat/completions", d.url);
     try std.testing.expectEqualStrings("local", d.model);
+    try std.testing.expectEqual(@as(f32, 0.7), d.temperature);
+    try std.testing.expect(d.max_tokens == null);
     // No key in the config: the brain key comes from the
     // environment only (SANDO_BRAIN_API_KEY).
     try std.testing.expect(d.api_key == null);
@@ -2801,15 +2855,25 @@ test "resolveBrain and resolvePulse prefer CLI over config" {
     // the file) rides through, and CLI url/model overrides still
     // win without dropping it.
     cfg.brain.api_key = "env-key-123";
-    const k = resolveBrain(&cfg, "http://192.168.1.5:11434/v1/chat/completions", "sando-brain-7b");
+    const k = resolveBrain(&cfg, "http://192.168.1.5:11434/v1/chat/completions", "sando-brain-7b", null, null);
     try std.testing.expectEqualStrings("http://192.168.1.5:11434/v1/chat/completions", k.url);
     try std.testing.expectEqualStrings("sando-brain-7b", k.model);
     try std.testing.expectEqualStrings("env-key-123", k.api_key.?);
+    // CLI sampling overrides win too, and the config values ride
+    // through when the flags are absent.
+    cfg.brain.temperature = 0.2;
+    cfg.brain.max_tokens = 100;
+    const s = resolveBrain(&cfg, null, null, 0.9, 400);
+    try std.testing.expectEqual(@as(f32, 0.9), s.temperature);
+    try std.testing.expectEqual(@as(?u32, 400), s.max_tokens);
+    const t = resolveBrain(&cfg, null, null, null, null);
+    try std.testing.expectEqual(@as(f32, 0.2), t.temperature);
+    try std.testing.expectEqual(@as(?u32, 100), t.max_tokens);
     const p = resolvePulse(&cfg, null, false);
     try std.testing.expectEqualStrings("http://127.0.0.1:9000", p.url);
     try std.testing.expect(p.enabled);
     // CLI wins.
-    const c = resolveBrain(&cfg, "http://192.168.1.5:11434/v1/chat/completions", "sando-brain-7b");
+    const c = resolveBrain(&cfg, "http://192.168.1.5:11434/v1/chat/completions", "sando-brain-7b", null, null);
     try std.testing.expectEqualStrings("http://192.168.1.5:11434/v1/chat/completions", c.url);
     try std.testing.expectEqualStrings("sando-brain-7b", c.model);
     const q = resolvePulse(&cfg, "http://192.168.1.5:9000", false);

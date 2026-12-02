@@ -129,15 +129,15 @@ English Moonshine, and the report says the transcript is partial.
 `{"id":"fbcab9760c625bbd","language":"en","voice":"v1","turns":0}`.
 Unknown codes are 400.
 Sessions are in-memory, capped at `--max-sessions` (default 32);
-the oldest evicts when the cap is hit. The brain over HTTP is the
-mock brain only — a real LLM brain is a library-level choice
-(`brain.AgentBrain`), not an HTTP one, so no key ever crosses the
-wire.
+the oldest evicts when the cap is hit. The brain behind the
+server's ask endpoint is the mock brain — a real LLM brain over
+HTTP is available to the CLI instead (`converse --brain http`,
+see below), so no key ever crosses the server wire.
 
 `POST /v1/conversation/<id>/ask` `{"text":"hello"}` →
 `{"id":"...","transcript":"hello","reply":"Hey! Good to hear you. What's going on?","asr":"skipped","brain":"ran","tts":"unavailable","pulse":"skipped","pulse_note":null,"pulse_context":null,"barged_in":false,"turns":2,"partial_reply":null,"interrupt_text":null}`.
 
-When the turn asks something knowledge-needing and Pulse is on, the ask goes to Pulse first and the answer rides in the brain's prompt: `pulse` is `"ran"` with `pulse_note` like `"Pulse: 2 sources, confidence 0.82"` and `pulse_context` carrying the formatted knowledge the brain saw. When Pulse is unreachable or has nothing on the question, `pulse` is `"unavailable"`, `pulse_note` says so plainly, and the turn still runs without knowledge — the engine never fakes an answer. `pulse` is `"skipped"` when Pulse is disabled or the turn is not a question. Pulse is configured in the `[pulse]` section of `config/sando.toml` (`url`, default `http://127.0.0.1:9000`; `enabled`, default `true`) and the brain model path in `[brain]` (`url`, default the local Ollama chat-completions endpoint; `model`, default `"local"`); `converse` accepts `--pulse-url`, `--no-pulse`, `--brain-url`, `--brain-model` for one run.
+When the turn asks something knowledge-needing and Pulse is on, the ask goes to Pulse first and the answer rides in the brain's prompt: `pulse` is `"ran"` with `pulse_note` like `"Pulse: 2 sources, confidence 0.82"` and `pulse_context` carrying the formatted knowledge the brain saw. When Pulse is unreachable or has nothing on the question, `pulse` is `"unavailable"`, `pulse_note` says so plainly, and the turn still runs without knowledge — the engine never fakes an answer. `pulse` is `"skipped"` when Pulse is disabled or the turn is not a question. Pulse is configured in the `[pulse]` section of `config/sando.toml` (`url`, default `http://127.0.0.1:9000`; `enabled`, default `true`) and the brain in `[brain]` (`url`, default the local Ollama chat-completions endpoint; `model`, default `"local"`; `temperature`, default `0.7`; `max_tokens`, optional — omitted when unset so the server default applies). `converse` accepts `--pulse-url`, `--no-pulse`, `--brain-url`, `--brain-model`, `--brain-temperature`, `--brain-max-tokens` for one run. The brain key is never in the file: set `SANDO_BRAIN_API_KEY` in the environment, or drop it in a `.env` file in the run directory (real environment wins over `.env`). The brain sends the session's system prompt as a real `{"role":"system",...}` message first, then the turn as the `user` message.
 `asr`/`brain`/`tts` are leg statuses (`skipped`/`ran`/`unavailable`
 for text turns; `tts` is `unavailable` on this VM).
 
@@ -238,8 +238,11 @@ sample.
   agents, AI video voice, or game NPC voices.** All explicitly out
   of Phase 5; the server is a local dev server, not a production
   deployment (see `docs/DEPLOY.md`).
-- **No real cloud LLM calls.** The HTTP brain is the mock brain;
-  cloud transport is tested against a local mock only.
+- **No real cloud LLM calls.** The HTTP brain is proven against
+  a local mock endpoint only; a real key works now
+  (`SANDO_BRAIN_API_KEY` in the environment or a `.env` file),
+  but no real cloud call has been made from this VM yet — that
+  live test is the owner's step.
 - **TTS and some ASR models do not run on this VM** (see the 503s
   above). The API reports that instead of simulating it.
 - **Sessions and jobs are in-memory.** A restart forgets

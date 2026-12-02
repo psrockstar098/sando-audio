@@ -138,6 +138,12 @@ pub const Session = struct {
         }
     }
 
+    /// The system prompt this session uses: the operator's
+    /// override, else the built-in Sando persona (persona.zig).
+    pub fn systemPrompt(self: *const Session) []const u8 {
+        return self.system_prompt orelse persona.default_persona_prompt;
+    }
+
     /// Render the prompt the brain sees: the system prompt (the
     /// operator's override, else the default Sando persona), the
     /// Pulse knowledge for this turn when there is any, the
@@ -147,10 +153,21 @@ pub const Session = struct {
     /// turn — including the follow-up after a barge-in, which
     /// re-renders it.
     pub fn renderPrompt(self: *const Session, alloc: std.mem.Allocator) ![]const u8 {
+        const body = try self.renderPromptBody(alloc);
+        defer alloc.free(body);
+        return std.fmt.allocPrint(alloc, "{s}\n{s}", .{ self.systemPrompt(), body });
+    }
+
+    /// The prompt body WITHOUT the system prompt: language line,
+    /// Pulse knowledge, history, trailing "Assistant:" cue.
+    /// processText passes the body and the system prompt
+    /// separately to the brain, so a structured brain (HTTP) can
+    /// send the system prompt as a real `system` message while
+    /// text brains re-prepend it (see brain.zig). Byte-identical
+    /// to renderPrompt minus the first line.
+    pub fn renderPromptBody(self: *const Session, alloc: std.mem.Allocator) ![]const u8 {
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(alloc);
-        try out.appendSlice(alloc, self.system_prompt orelse persona.default_persona_prompt);
-        try out.append(alloc, '\n');
         // Phase 4: the session language shapes the instruction.
         // Unregistered codes add nothing (the prompt stays exactly
         // as Phase 3 wrote it).
@@ -846,8 +863,10 @@ const TtsStreamCtx = struct {
     /// Stream the brain's reply for `prompt` and speak its
     /// sentences as they arrive. Returns the full reply text
     /// (owned). `error.Cancelled` leaves the partial reply in
-    /// `reply_buf` for the caller to keep.
-    fn runBrain(self: *Conversation, prompt: []const u8) ![]const u8 {
+    /// `reply_buf` for the caller to keep. `system_prompt` is the
+    /// resolved system prompt for this turn, passed separately so
+    /// a structured brain can send it as a `system` message.
+    fn runBrain(self: *Conversation, prompt: []const u8, system_prompt: []const u8) ![]const u8 {
         self.reply_buf.clearRetainingCapacity();
         self.chunker.deinit();
         self.chunker = SentenceChunker.init(self.alloc);
@@ -857,6 +876,7 @@ const TtsStreamCtx = struct {
             self.alloc,
             self.io,
             prompt,
+            system_prompt,
             &self.cancel_requested,
             self,
             onBrainChunk,
@@ -932,15 +952,16 @@ const TtsStreamCtx = struct {
         // which re-renders the prompt before this returns.
         defer self.session.clearKnowledgeContext();
         try self.fetchPulseKnowledge(&result, trimmed);
-        const prompt = try self.session.renderPrompt(self.alloc);
+        const prompt = try self.session.renderPromptBody(self.alloc);
         defer self.alloc.free(prompt);
+        const system_prompt = self.session.systemPrompt();
         self.resetTurnState();
         // The TTS worker lives for the whole turn (Fix 1): both
         // brain calls (reply + barge-in follow-up) enqueue into it,
         // and it is joined before this returns.
         self.startTtsWorker();
         defer self.stopTtsWorker();
-        const reply = self.runBrain(prompt) catch |err| {
+        const reply = self.runBrain(prompt, system_prompt) catch |err| {
             if (err != error.Cancelled) return err;
             // Interrupted mid-reply.
             const partial = try self.alloc.dupe(u8, self.reply_buf.items);
@@ -954,14 +975,14 @@ const TtsStreamCtx = struct {
             if (partial.len > 0) try self.session.appendTurn(.assistant, partial);
             if (result.interrupt_text) |it| {
                 try self.session.appendTurn(.user, it);
-                const follow_prompt = try self.session.renderPrompt(self.alloc);
+                const follow_prompt = try self.session.renderPromptBody(self.alloc);
                 defer self.alloc.free(follow_prompt);
                 self.resetForFollowUp();
                 // Mark the follow-up in the live echo: without this the
                 // follow-up's chunks stream onto the same line as the
                 // cut-off reply ("Hello!Why did...").
                 if (self.echo) |w| w.print("\n[Sando, after interruption] ", .{}) catch {};
-                const follow = try self.runBrain(follow_prompt);
+                const follow = try self.runBrain(follow_prompt, self.session.systemPrompt());
                 try self.session.appendTurn(.assistant, follow);
                 self.alloc.free(result.reply);
                 result.reply = follow;
@@ -1088,6 +1109,34 @@ test "session prompt renders history with roles" {
     try std.testing.expect(std.mem.indexOf(u8, prompt, "User: hello\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "Assistant: hi there\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "User: what can you do\nAssistant:"));
+}
+
+test "renderPromptBody is renderPrompt minus the system prompt line" {
+    const alloc = std.testing.allocator;
+    var session = try Session.init(alloc, std.testing.io, "v1", "en");
+    defer session.deinit();
+    session.system_prompt = "You are a pirate. Answer like a pirate.";
+    try session.appendTurn(.user, "hello");
+    try session.appendTurn(.assistant, "ahoy");
+    const full = try session.renderPrompt(alloc);
+    defer alloc.free(full);
+    const body = try session.renderPromptBody(alloc);
+    defer alloc.free(body);
+    // The body carries the history but not the system prompt.
+    try std.testing.expect(std.mem.indexOf(u8, body, "You are a pirate") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "User: hello\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, body, "Assistant:"));
+    // And the full prompt is exactly system + newline + body.
+    const rebuilt = try std.fmt.allocPrint(alloc, "{s}\n{s}", .{ session.systemPrompt(), body });
+    defer alloc.free(rebuilt);
+    try std.testing.expectEqualStrings(full, rebuilt);
+    // No override: the resolved system prompt is the built-in
+    // persona, and the body still excludes it.
+    session.system_prompt = null;
+    try std.testing.expect(std.mem.indexOf(u8, session.systemPrompt(), "Talk like a real person") != null);
+    const body2 = try session.renderPromptBody(alloc);
+    defer alloc.free(body2);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "Talk like a real person") == null);
 }
 
 test "split sentences at terminators, long runs, and the tail" {

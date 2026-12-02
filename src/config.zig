@@ -60,16 +60,35 @@ pub const ModelEntry = struct {
 /// The brain model path. The engine does NOT run LLM weights
 /// itself (audio.cpp is audio models only) — the brain lives
 /// behind an OpenAI-compatible server (Ollama by default), and
-/// this section says which server and which model to ask for.
-/// `api_key` is NOT a config-file key: it is filled in from the
-/// environment only (`SANDO_BRAIN_API_KEY`) at the call site that
-/// builds the brain, and the parser rejects `api_key` under
-/// `[brain]` — a key must never sit in a file.
+/// this section says which server and which model to ask for, and
+/// how it should answer. `temperature` (0–2, default 0.7) and
+/// `max_tokens` (optional; when set it is sent in the request
+/// body, when unset it is omitted so the server default applies)
+/// are the sampling settings. `api_key` is NOT a config-file key:
+/// it is filled in from the environment only
+/// (`SANDO_BRAIN_API_KEY`) at the call site that builds the
+/// brain, and the parser rejects `api_key` under `[brain]` — a
+/// key must never sit in a file.
 pub const BrainConfig = struct {
     url: []const u8 = "http://127.0.0.1:11434/v1/chat/completions",
     model: []const u8 = "local",
+    temperature: f32 = 0.7,
+    max_tokens: ?u32 = null,
     api_key: ?[]const u8 = null,
 };
+
+/// Validate brain sampling settings: temperature 0–2 (the
+/// OpenAI range), max_tokens ≥ 1 when set. Shared by the
+/// `[brain]` parser and the CLI flag parser so both reject the
+/// same typos with the same error.
+pub fn validateBrainSettings(temperature: ?f32, max_tokens: ?u32) ConfigError!void {
+    if (temperature) |t| {
+        if (std.math.isNan(t) or std.math.isInf(t) or t < 0 or t > 2) return error.InvalidValue;
+    }
+    if (max_tokens) |mt| {
+        if (mt == 0) return error.InvalidValue;
+    }
+}
 
 /// Sando Pulse, the knowledge side. The engine asks Pulse for
 /// knowledge out of the box (enabled by default); the URL points
@@ -236,6 +255,12 @@ pub fn parse(alloc: std.mem.Allocator, text: []const u8) ConfigError!Config {
                     brain_cfg.url = try a.dupe(u8, try parseString(raw_value));
                 } else if (std.mem.eql(u8, key, "model")) {
                     brain_cfg.model = try a.dupe(u8, try parseString(raw_value));
+                } else if (std.mem.eql(u8, key, "temperature")) {
+                    brain_cfg.temperature = try parseFloat(raw_value);
+                } else if (std.mem.eql(u8, key, "max_tokens")) {
+                    const v = try parseInt(raw_value);
+                    if (v < 1 or v > 0xffff_ffff) return error.InvalidValue;
+                    brain_cfg.max_tokens = @intCast(v);
                 } else {
                     return error.UnknownKey;
                 }
@@ -300,6 +325,7 @@ pub fn parse(alloc: std.mem.Allocator, text: []const u8) ConfigError!Config {
     if (brain_cfg.url.len == 0 or (!std.mem.startsWith(u8, brain_cfg.url, "http://") and !std.mem.startsWith(u8, brain_cfg.url, "https://"))) return error.InvalidValue;
     if (pulse_cfg.url.len == 0 or (!std.mem.startsWith(u8, pulse_cfg.url, "http://") and !std.mem.startsWith(u8, pulse_cfg.url, "https://"))) return error.InvalidValue;
     if (brain_cfg.model.len == 0) return error.InvalidValue;
+    try validateBrainSettings(brain_cfg.temperature, brain_cfg.max_tokens);
 
     for (models.items) |m| {
         if (m.name.len == 0 or m.file.len == 0) return error.MissingField;
@@ -370,6 +396,10 @@ fn parseInt(raw: []const u8) ConfigError!i64 {
     return std.fmt.parseInt(i64, raw, 10) catch return error.InvalidValue;
 }
 
+fn parseFloat(raw: []const u8) ConfigError!f32 {
+    return std.fmt.parseFloat(f32, raw) catch return error.InvalidValue;
+}
+
 fn parseBool(raw: []const u8) ConfigError!bool {
     if (std.mem.eql(u8, raw, "true")) return true;
     if (std.mem.eql(u8, raw, "false")) return false;
@@ -392,14 +422,20 @@ pub const example_config =
     \\
     \\# The brain model path. The engine does not run LLM weights
     \\# itself — the brain lives behind an OpenAI-compatible server
-    \\# (Ollama by default). Set the server and model here; the
-    \\# --brain-url / --brain-model flags override these two lines.
-    \\# The key is NOT here: when the endpoint needs one, set
-    \\# SANDO_BRAIN_API_KEY in the environment; the parser rejects
-    \\# api_key in this file.
+    \\# (Ollama by default). Set the server, model, and sampling
+    \\# here; --brain-url / --brain-model / --brain-temperature /
+    \\# --brain-max-tokens override them for one run. The key is
+    \\# NOT here: when the endpoint needs one, set
+    \\# SANDO_BRAIN_API_KEY in the environment (or a .env file in
+    \\# the run directory); the parser rejects api_key in this file.
+    \\# OpenAI example (key via the environment only):
+    \\#   url = "https://api.openai.com/v1/chat/completions"
+    \\#   model = "gpt-4o-mini"
     \\[brain]
     \\url = "http://127.0.0.1:11434/v1/chat/completions"
     \\model = "local"
+    \\temperature = 0.7
+    \\# max_tokens = 256
     \\
     \\# Sando Pulse, the knowledge side. On out of the box: when a
     \\# turn needs knowledge, the engine asks Pulse first and the
@@ -603,6 +639,8 @@ test "brain and pulse sections default when absent, override when present" {
     // Absent sections = the out-of-the-box defaults.
     try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1/chat/completions", cfg.brain.url);
     try std.testing.expectEqualStrings("local", cfg.brain.model);
+    try std.testing.expectEqual(@as(f32, 0.7), cfg.brain.temperature);
+    try std.testing.expect(cfg.brain.max_tokens == null);
     try std.testing.expectEqualStrings("http://127.0.0.1:9000", cfg.pulse.url);
     try std.testing.expect(cfg.pulse.enabled);
 
@@ -616,6 +654,8 @@ test "brain and pulse sections default when absent, override when present" {
         \\[brain]
         \\url = "http://192.168.1.5:11434/v1/chat/completions"
         \\model = "sando-brain-7b"
+        \\temperature = 0.3
+        \\max_tokens = 512
         \\[pulse]
         \\url = "http://192.168.1.5:9000"
         \\enabled = false
@@ -625,6 +665,8 @@ test "brain and pulse sections default when absent, override when present" {
     defer cfg2.deinit();
     try std.testing.expectEqualStrings("http://192.168.1.5:11434/v1/chat/completions", cfg2.brain.url);
     try std.testing.expectEqualStrings("sando-brain-7b", cfg2.brain.model);
+    try std.testing.expectEqual(@as(f32, 0.3), cfg2.brain.temperature);
+    try std.testing.expectEqual(@as(?u32, 512), cfg2.brain.max_tokens);
     try std.testing.expectEqualStrings("http://192.168.1.5:9000", cfg2.pulse.url);
     try std.testing.expect(!cfg2.pulse.enabled);
 }
@@ -697,4 +739,39 @@ test "brain and pulse reject bad urls and unknown keys" {
         \\
     ;
     try std.testing.expectError(error.UnknownSection, parse(alloc, bad_section));
+}
+
+test "brain temperature and max_tokens validation" {
+    const alloc = std.testing.allocator;
+    const head =
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[brain]
+        \\
+    ;
+    // Temperature is the OpenAI range 0–2; outside it is a typo,
+    // not a setting. max_tokens must be at least 1.
+    try std.testing.expectError(error.InvalidValue, parse(alloc, head ++ "temperature = 2.5\n"));
+    try std.testing.expectError(error.InvalidValue, parse(alloc, head ++ "temperature = -0.1\n"));
+    try std.testing.expectError(error.InvalidValue, parse(alloc, head ++ "temperature = hot\n"));
+    try std.testing.expectError(error.InvalidValue, parse(alloc, head ++ "max_tokens = 0\n"));
+    try std.testing.expectError(error.InvalidValue, parse(alloc, head ++ "max_tokens = -5\n"));
+    // The edges are valid.
+    var low = try parse(alloc, head ++ "temperature = 0\n");
+    defer low.deinit();
+    try std.testing.expectEqual(@as(f32, 0), low.brain.temperature);
+    var high = try parse(alloc, head ++ "temperature = 2\nmax_tokens = 1\n");
+    defer high.deinit();
+    try std.testing.expectEqual(@as(f32, 2), high.brain.temperature);
+    try std.testing.expectEqual(@as(?u32, 1), high.brain.max_tokens);
+    // The shared validator agrees with the parser (the CLI flag
+    // path uses it too).
+    try std.testing.expectError(error.InvalidValue, validateBrainSettings(2.5, null));
+    try std.testing.expectError(error.InvalidValue, validateBrainSettings(null, 0));
+    try validateBrainSettings(0.7, null);
+    try validateBrainSettings(null, 256);
 }

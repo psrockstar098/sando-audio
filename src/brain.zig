@@ -51,6 +51,13 @@ pub const Brain = struct {
         /// Stream the reply for `prompt`. Chunks arrive via
         /// `on_chunk` as they are produced; the full reply text is
         /// returned (owned by the caller, allocated with `alloc`).
+        /// `system_prompt`, when non-null, is the resolved system
+        /// prompt for this turn (the session override, else the
+        /// built-in Sando persona) — passed separately from the
+        /// prompt so a structured brain can send it as a real
+        /// `system` message instead of text baked into the user
+        /// turn. Text brains (mock, agent) re-prepend it, so what
+        /// they see is byte-identical to the old flat prompt.
         /// `cancel`, when non-null, is an atomic flag polled
         /// between chunks: when it becomes true the brain stops
         /// and returns `error.Cancelled`. Atomic so any thread —
@@ -61,6 +68,7 @@ pub const Brain = struct {
             alloc: std.mem.Allocator,
             io: std.Io,
             prompt: []const u8,
+            system_prompt: ?[]const u8,
             cancel: ?*const std.atomic.Value(bool),
             chunk_ctx: *anyopaque,
             on_chunk: ChunkFn,
@@ -76,11 +84,12 @@ pub const Brain = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         prompt: []const u8,
+        system_prompt: ?[]const u8,
         cancel: ?*const std.atomic.Value(bool),
         chunk_ctx: *anyopaque,
         on_chunk: ChunkFn,
     ) anyerror![]const u8 {
-        return self.vtable.reply(self.ptr, alloc, io, prompt, cancel, chunk_ctx, on_chunk);
+        return self.vtable.reply(self.ptr, alloc, io, prompt, system_prompt, cancel, chunk_ctx, on_chunk);
     }
 
     pub fn brainName(self: Brain) []const u8 {
@@ -185,13 +194,20 @@ pub const MockBrain = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         prompt: []const u8,
+        system_prompt: ?[]const u8,
         cancel: ?*const std.atomic.Value(bool),
         chunk_ctx: *anyopaque,
         on_chunk: ChunkFn,
     ) anyerror![]const u8 {
         _ = io;
         const self: *MockBrain = @ptrCast(@alignCast(ptr));
-        const reply = self.pickReply(alloc, prompt) catch |err| return err;
+        // A text brain sees one flat prompt: the system prompt
+        // rides at the top, exactly as renderPrompt wrote it
+        // before the split — so the mock's replies are
+        // byte-identical to before, whatever the caller passes.
+        const full: []const u8 = if (system_prompt) |sp| try std.fmt.allocPrint(alloc, "{s}\n{s}", .{ sp, prompt }) else prompt;
+        defer if (system_prompt != null) alloc.free(full);
+        const reply = self.pickReply(alloc, full) catch |err| return err;
         defer alloc.free(reply);
         // Stream word by word; the joined chunks equal the reply.
         var it = std.mem.splitScalar(u8, reply, ' ');
@@ -294,13 +310,19 @@ pub const AgentBrain = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         prompt: []const u8,
+        system_prompt: ?[]const u8,
         cancel: ?*const std.atomic.Value(bool),
         chunk_ctx: *anyopaque,
         on_chunk: ChunkFn,
     ) anyerror![]const u8 {
         _ = io;
         const self: *AgentBrain = @ptrCast(@alignCast(ptr));
-        return self.callback(self.ctx, alloc, prompt, cancel, chunk_ctx, on_chunk);
+        // The host callback takes one flat prompt, so the system
+        // prompt rides at the top exactly as before the split —
+        // the host sees byte-identical text to the old call.
+        const full: []const u8 = if (system_prompt) |sp| try std.fmt.allocPrint(alloc, "{s}\n{s}", .{ sp, prompt }) else prompt;
+        defer if (system_prompt != null) alloc.free(full);
+        return self.callback(self.ctx, alloc, full, cancel, chunk_ctx, on_chunk);
     }
 };
 
@@ -503,22 +525,36 @@ pub const SseParser = struct {
 };
 
 const ChatMessage = struct { role: []const u8, content: []const u8 };
-const ChatRequest = struct {
-    model: []const u8,
-    messages: []const ChatMessage,
-    stream: bool,
-    temperature: f32,
-};
 
 /// Build the OpenAI-compatible chat-completions request body.
-pub fn buildChatRequest(alloc: std.mem.Allocator, model: []const u8, prompt: []const u8) ![]const u8 {
-    const req = ChatRequest{
-        .model = model,
-        .messages = &.{.{ .role = "user", .content = prompt }},
-        .stream = true,
-        .temperature = 0.7,
-    };
-    return std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(req, .{})});
+/// `system_prompt`, when present, goes first as a real
+/// `{"role":"system",...}` message and the turn is the `user`
+/// message; when null there is only the user message.
+/// `temperature` is always sent; `max_tokens` is sent only when
+/// set, so an unset value leaves the server default in place
+/// (an explicit null would not). The model and message strings
+/// are JSON-escaped via std.json, so quotes and newlines in the
+/// prompt stay valid JSON.
+pub fn buildChatRequest(
+    alloc: std.mem.Allocator,
+    model: []const u8,
+    system_prompt: ?[]const u8,
+    prompt: []const u8,
+    temperature: f32,
+    max_tokens: ?u32,
+) ![]const u8 {
+    var messages = std.ArrayList(ChatMessage).empty;
+    defer messages.deinit(alloc);
+    if (system_prompt) |sp| try messages.append(alloc, .{ .role = "system", .content = sp });
+    try messages.append(alloc, .{ .role = "user", .content = prompt });
+    const model_json = try std.json.Stringify.valueAlloc(alloc, model, .{});
+    defer alloc.free(model_json);
+    const messages_json = try std.json.Stringify.valueAlloc(alloc, messages.items, .{});
+    defer alloc.free(messages_json);
+    if (max_tokens) |mt| {
+        return std.fmt.allocPrint(alloc, "{{\"model\":{s},\"messages\":{s},\"stream\":true,\"temperature\":{d},\"max_tokens\":{d}}}", .{ model_json, messages_json, temperature, mt });
+    }
+    return std.fmt.allocPrint(alloc, "{{\"model\":{s},\"messages\":{s},\"stream\":true,\"temperature\":{d}}}", .{ model_json, messages_json, temperature });
 }
 
 /// OpenAI-compatible chat-completions brain over `sender`.
@@ -527,15 +563,20 @@ pub fn buildChatRequest(alloc: std.mem.Allocator, model: []const u8, prompt: []c
 /// when set, the sender sends `Authorization: Bearer <key>`, and
 /// when null no Authorization header is sent. The key is never
 /// logged, never put in a config file, and never appears in an
-/// error message.
+/// error message. `temperature` (default 0.7) and `max_tokens`
+/// (null = omit, server default) come from `[brain]` in the
+/// config, with the --brain-temperature / --brain-max-tokens
+/// flags overriding for one run.
 pub const HttpBrain = struct {
     url: []const u8,
     model: []const u8,
     api_key: ?[]const u8 = null,
+    temperature: f32 = 0.7,
+    max_tokens: ?u32 = null,
     sender: Sender,
 
-    pub fn init(url: []const u8, model: []const u8, api_key: ?[]const u8, sender: Sender) HttpBrain {
-        return .{ .url = url, .model = model, .api_key = api_key, .sender = sender };
+    pub fn init(url: []const u8, model: []const u8, api_key: ?[]const u8, temperature: f32, max_tokens: ?u32, sender: Sender) HttpBrain {
+        return .{ .url = url, .model = model, .api_key = api_key, .temperature = temperature, .max_tokens = max_tokens, .sender = sender };
     }
 
     pub fn asBrain(self: *HttpBrain) Brain {
@@ -559,6 +600,7 @@ pub const HttpBrain = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         prompt: []const u8,
+        system_prompt: ?[]const u8,
         cancel: ?*const std.atomic.Value(bool),
         chunk_ctx: *anyopaque,
         on_chunk: ChunkFn,
@@ -567,7 +609,7 @@ pub const HttpBrain = struct {
         if (cancel) |c| {
             if (c.load(.acquire)) return error.Cancelled;
         }
-        const body = try buildChatRequest(alloc, self.model, prompt);
+        const body = try buildChatRequest(alloc, self.model, system_prompt, prompt, self.temperature, self.max_tokens);
         defer alloc.free(body);
         var collector = Collector.init(alloc, chunk_ctx, on_chunk);
         defer collector.deinit();
@@ -653,7 +695,7 @@ test "mock brain streams scripted replies word by word" {
 
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
-    const reply = try b.reply(alloc, std.testing.io, "User: tell me a joke\nAssistant:", null, &collector, collectorChunk);
+    const reply = try b.reply(alloc, std.testing.io, "User: tell me a joke\nAssistant:", null, null, &collector, collectorChunk);
     defer alloc.free(reply);
     try std.testing.expect(std.mem.indexOf(u8, reply, "cache") != null);
     // The joined chunks equal the reply exactly.
@@ -662,7 +704,7 @@ test "mock brain streams scripted replies word by word" {
     // Default reply for an unmatched prompt.
     var collector2 = Collector.init(alloc, null, null);
     defer collector2.deinit();
-    const reply2 = try b.reply(alloc, std.testing.io, "User: zqxj vbnm\nAssistant:", null, &collector2, collectorChunk);
+    const reply2 = try b.reply(alloc, std.testing.io, "User: zqxj vbnm\nAssistant:", null, null, &collector2, collectorChunk);
     defer alloc.free(reply2);
     try std.testing.expectEqualStrings(MockBrain.default_reply_text, reply2);
 }
@@ -675,7 +717,7 @@ test "mock brain matches the last user turn, not history" {
     defer collector.deinit();
     // History mentions a joke; the current turn does not.
     const prompt = "You are Sando.\nUser: tell me a joke\nAssistant: Why did the developer go broke? Because he used up all his cache.\nUser: what can you do\nAssistant:";
-    const reply = try b.reply(alloc, std.testing.io, prompt, null, &collector, collectorChunk);
+    const reply = try b.reply(alloc, std.testing.io, prompt, null, null, &collector, collectorChunk);
     defer alloc.free(reply);
     try std.testing.expect(std.mem.indexOf(u8, reply, "picking up Koloqua") != null);
 }
@@ -695,7 +737,7 @@ test "mock brain stops on cancel" {
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
     var cancelled = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.Cancelled, b.reply(alloc, std.testing.io, "User: hello\nAssistant:", &cancelled, &collector, collectorChunk));
+    try std.testing.expectError(error.Cancelled, b.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, &cancelled, &collector, collectorChunk));
 }
 
 test "cancel set from another thread stops a streaming brain" {
@@ -720,7 +762,7 @@ test "cancel set from another thread stops a streaming brain" {
     defer collector.deinit();
     // "xyzzy" matches no rule, so the brain streams default_reply
     // (the 20,000-word text) instead of a short scripted reply.
-    const result = b.reply(alloc, std.testing.io, "User: xyzzy\nAssistant:", &cancelled, &collector, collectorChunk);
+    const result = b.reply(alloc, std.testing.io, "User: xyzzy\nAssistant:", null, &cancelled, &collector, collectorChunk);
     setter.join();
     try std.testing.expectError(error.Cancelled, result);
 }
@@ -770,13 +812,13 @@ test "http brain sends an openai-compatible request and streams the reply" {
         },
     };
     defer sender.deinit();
-    var http = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", null, sender.asSender());
+    var http = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", null, 0.7, null, sender.asSender());
     const b = http.asBrain();
     try std.testing.expectEqualStrings("http", b.brainName());
 
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
-    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, &collector, collectorChunk);
+    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, null, &collector, collectorChunk);
     defer alloc.free(reply);
     try std.testing.expectEqualStrings("Hello", reply);
     try std.testing.expectEqualStrings("Hello", collector.list.items);
@@ -796,11 +838,11 @@ test "http brain sends bearer key when set, omits it when unset" {
 
     var sender = TestSender{ .chunks = &.{sse} };
     defer sender.deinit();
-    var http = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", "test-key-123", sender.asSender());
+    var http = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", "test-key-123", 0.7, null, sender.asSender());
     const b = http.asBrain();
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
-    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, &collector, collectorChunk);
+    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, null, &collector, collectorChunk);
     defer alloc.free(reply);
     try std.testing.expectEqualStrings("Hi", reply);
     // The key reached the transport — and only the key, never
@@ -811,14 +853,140 @@ test "http brain sends bearer key when set, omits it when unset" {
     // is sent and local Ollama keeps working.
     var sender2 = TestSender{ .chunks = &.{sse} };
     defer sender2.deinit();
-    var http2 = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", null, sender2.asSender());
+    var http2 = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", null, 0.7, null, sender2.asSender());
     const b2 = http2.asBrain();
     var collector2 = Collector.init(alloc, null, null);
     defer collector2.deinit();
-    const reply2 = try b2.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, &collector2, collectorChunk);
+    const reply2 = try b2.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, null, &collector2, collectorChunk);
     defer alloc.free(reply2);
     try std.testing.expectEqualStrings("Hi", reply2);
     try std.testing.expect(sender2.key_seen == null);
+}
+
+test "buildChatRequest puts the system prompt first, then the user turn" {
+    const alloc = std.testing.allocator;
+    // System message first, temperature and max_tokens present.
+    const body = try buildChatRequest(alloc, "gpt-4o-mini", "You are Sando.", "User: hello\nAssistant:", 0.3, 50);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"gpt-4o-mini\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"role\":\"system\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"content\":\"You are Sando.\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"role\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":0.3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_tokens\":50") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
+    // The system message comes before the user message.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"role\":\"system\"").? < std.mem.indexOf(u8, body, "\"role\":\"user\"").?);
+    // The body is valid JSON with the messages in order.
+    const ChatBody = struct {
+        model: []const u8,
+        messages: []struct { role: []const u8, content: []const u8 },
+        stream: bool,
+        temperature: f32,
+        max_tokens: ?u32 = null,
+    };
+    var parsed = try std.json.parseFromSlice(ChatBody, alloc, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("system", parsed.value.messages[0].role);
+    try std.testing.expectEqualStrings("user", parsed.value.messages[1].role);
+    try std.testing.expectEqual(@as(f32, 0.3), parsed.value.temperature);
+    try std.testing.expectEqual(@as(?u32, 50), parsed.value.max_tokens);
+
+    // No system prompt, no max_tokens: only the user message, and
+    // max_tokens is omitted entirely (not null) so the server
+    // default applies.
+    const body2 = try buildChatRequest(alloc, "local-model", null, "User: hello\nAssistant:", 0.7, null);
+    defer alloc.free(body2);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "\"role\":\"system\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "\"temperature\":0.7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "max_tokens") == null);
+    var parsed2 = try std.json.parseFromSlice(ChatBody, alloc, body2, .{});
+    defer parsed2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed2.value.messages.len);
+    try std.testing.expect(parsed2.value.max_tokens == null);
+
+    // Quotes and newlines in the prompt stay valid JSON.
+    const body3 = try buildChatRequest(alloc, "local-model", "Say \"hi\".", "User: he said \"yo\"\nAssistant:", 1, null);
+    defer alloc.free(body3);
+    var parsed3 = try std.json.parseFromSlice(ChatBody, alloc, body3, .{});
+    defer parsed3.deinit();
+    try std.testing.expectEqualStrings("Say \"hi\".", parsed3.value.messages[0].content);
+    try std.testing.expectEqualStrings("User: he said \"yo\"\nAssistant:", parsed3.value.messages[1].content);
+}
+
+test "http brain request body carries system message, temperature, max_tokens" {
+    const alloc = std.testing.allocator;
+    const sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+
+    var sender = TestSender{ .chunks = &.{sse} };
+    defer sender.deinit();
+    var http = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "gpt-4o-mini", null, 0.3, 50, sender.asSender());
+    const b = http.asBrain();
+    var collector = Collector.init(alloc, null, null);
+    defer collector.deinit();
+    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", "You are a pirate.", null, &collector, collectorChunk);
+    defer alloc.free(reply);
+    try std.testing.expectEqualStrings("Hi", reply);
+    const body = sender.body_seen.?;
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"role\":\"system\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"content\":\"You are a pirate.\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":0.3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_tokens\":50") != null);
+
+    // Defaults: temperature 0.7, no max_tokens, no system message.
+    var sender2 = TestSender{ .chunks = &.{sse} };
+    defer sender2.deinit();
+    var http2 = HttpBrain.init("http://127.0.0.1:18099/v1/chat/completions", "local-model", null, 0.7, null, sender2.asSender());
+    const b2 = http2.asBrain();
+    var collector2 = Collector.init(alloc, null, null);
+    defer collector2.deinit();
+    const reply2 = try b2.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, null, &collector2, collectorChunk);
+    defer alloc.free(reply2);
+    const body2 = sender2.body_seen.?;
+    try std.testing.expect(std.mem.indexOf(u8, body2, "\"temperature\":0.7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "max_tokens") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "\"role\":\"system\"") == null);
+}
+
+test "mock brain behaves the same with the system prompt split out" {
+    const alloc = std.testing.allocator;
+    var mock = MockBrain{};
+    const b = mock.asBrain();
+    // The same turn, with and without the system prompt passed
+    // separately, answers identically — the mock re-prepends it.
+    var collector = Collector.init(alloc, null, null);
+    defer collector.deinit();
+    const reply = try b.reply(alloc, std.testing.io, "User: tell me a joke\nAssistant:", "You are a pirate. Answer like a pirate.", null, &collector, collectorChunk);
+    defer alloc.free(reply);
+    try std.testing.expectEqualStrings("Why did the developer go broke? Because he used up all his cache.", reply);
+    var collector2 = Collector.init(alloc, null, null);
+    defer collector2.deinit();
+    const reply2 = try b.reply(alloc, std.testing.io, "User: tell me a joke\nAssistant:", null, null, &collector2, collectorChunk);
+    defer alloc.free(reply2);
+    try std.testing.expectEqualStrings(reply, reply2);
+}
+
+test "agent brain passes the host the full prompt, system prompt included" {
+    const alloc = std.testing.allocator;
+    const Ctx = struct {
+        fn cb(ctx: *anyopaque, cb_alloc: std.mem.Allocator, prompt: []const u8, cancel: ?*const std.atomic.Value(bool), chunk_ctx: *anyopaque, on_chunk: ChunkFn) anyerror![]const u8 {
+            _ = cancel;
+            _ = ctx;
+            // The host sees the system prompt at the top, exactly
+            // as the old flat prompt wrote it.
+            try std.testing.expect(std.mem.startsWith(u8, prompt, "You are a pirate.\nUser: hello\nAssistant:"));
+            try on_chunk(chunk_ctx, "host reply");
+            return try cb_alloc.dupe(u8, "host reply");
+        }
+    };
+    var ctx: u8 = 0;
+    var agent = AgentBrain{ .ctx = &ctx, .callback = Ctx.cb };
+    const b = agent.asBrain();
+    var collector = Collector.init(alloc, null, null);
+    defer collector.deinit();
+    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", "You are a pirate.", null, &collector, collectorChunk);
+    defer alloc.free(reply);
+    try std.testing.expectEqualStrings("host reply", reply);
 }
 
 test "agent brain calls the host callback" {
@@ -839,7 +1007,7 @@ test "agent brain calls the host callback" {
     try std.testing.expectEqualStrings("agent", b.brainName());
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
-    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, &collector, collectorChunk);
+    const reply = try b.reply(alloc, std.testing.io, "User: hello\nAssistant:", null, null, &collector, collectorChunk);
     defer alloc.free(reply);
     try std.testing.expectEqualStrings("host reply", reply);
     try std.testing.expectEqualStrings("host reply", collector.list.items);
@@ -918,11 +1086,11 @@ test "http brain streams from a real local server" {
     defer alloc.free(url);
 
     var sender = StdHttpSender{};
-    var http = HttpBrain.init(url, "local-model", null, sender.asSender());
+    var http = HttpBrain.init(url, "local-model", null, 0.7, null, sender.asSender());
     const b = http.asBrain();
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
-    const reply = try b.reply(alloc, io, "User: hello\nAssistant:", null, &collector, collectorChunk);
+    const reply = try b.reply(alloc, io, "User: hello\nAssistant:", null, null, &collector, collectorChunk);
     defer alloc.free(reply);
     try std.testing.expectEqualStrings("Hello", reply);
     // No key set: no Authorization header reached the server.
@@ -945,11 +1113,11 @@ test "http brain sends bearer header over the real sender" {
     defer alloc.free(url);
 
     var sender = StdHttpSender{};
-    var http = HttpBrain.init(url, "local-model", "test-key-abc", sender.asSender());
+    var http = HttpBrain.init(url, "local-model", "test-key-abc", 0.7, null, sender.asSender());
     const b = http.asBrain();
     var collector = Collector.init(alloc, null, null);
     defer collector.deinit();
-    const reply = try b.reply(alloc, io, "User: hello\nAssistant:", null, &collector, collectorChunk);
+    const reply = try b.reply(alloc, io, "User: hello\nAssistant:", null, null, &collector, collectorChunk);
     defer alloc.free(reply);
     try std.testing.expectEqualStrings("Hello", reply);
     // The real sender put the key on the wire as a Bearer header —

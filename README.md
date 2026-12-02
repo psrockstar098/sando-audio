@@ -42,10 +42,13 @@ for the verification results.
 
 ## What we need next
 
-- **A real brain.** `converse` still answers through a mock brain. Any
-  model can be plugged in now — stock Qwen3-TTS base, Moonshine or
-  Whisper for hearing, any LLM as the brain. A fine-tuned voice
-  swaps in later as a config change, not a rebuild.
+- **A real brain.** `converse --brain http` answers through any
+  OpenAI-compatible LLM now — local Ollama by default, or a cloud
+  endpoint with `SANDO_BRAIN_API_KEY` (environment or a `.env`
+  file) and the model, temperature, and max_tokens set in
+  `[brain]` (`config/sando.example.toml`). The system prompt goes
+  as a real `system` message. A fine-tuned voice swaps in later
+  as a config change, not a rebuild.
 - **Real tests, on a machine with a mic and RAM:** a live-mic
   end-to-end test (speak, get a spoken reply, measure the full loop);
   a real conversation test with a real brain; a second-language
@@ -110,7 +113,9 @@ sando-audio converse --wav turn.wav                    # speech-to-brain-to-spee
 sando-audio converse --wav turn.wav --interrupt cut.wav  # barge-in: interrupt mid-reply
 sando-audio converse --wav a.wav --wav b.wav --cache   # multi-turn, SmartCache on both legs
 sando-audio converse --wav turn.wav --brain http --brain-url http://127.0.0.1:11434/v1/chat/completions
-                                                       # OpenAI-compatible brain, local only, no key
+                                                       # OpenAI-compatible brain (local Ollama by default)
+sando-audio converse --wav turn.wav --brain http --brain-url https://api.openai.com/v1/chat/completions --brain-model gpt-4o-mini
+                                                       # cloud brain: SANDO_BRAIN_API_KEY in the env or a .env file
 sando-audio voices list
 sando-audio voices enroll-synthetic my-voice "My Voice"   # synthetic reference audio only
 sando-audio voices delete my-voice
@@ -131,9 +136,12 @@ sando-audio plugins load --manifest examples/plugins/noop/manifest.toml
 - TTS is not verified live on a small VM — the 1.9 GB model cannot
   load there. CI proves it on a 16 GB runner.
 - No real cloud brain has been called — the HTTP brain was proven only
-  against a local mock server.
-- No live microphone/speaker capture — WAV files (offline) and the null
-  device only.
+  against a local mock endpoint (header + body shape verified);
+  a real key now works, but that live call is the owner's step.
+- Live microphone/speaker capture exists (`live listen` / `talk` /
+  `converse`, `GET /v1/audio/devices`) but is proven only through
+  a virtual audio rig on this VM, with frame drops on 2 cores —
+  real mic/speaker proof still needs a machine with audio hardware.
 - No WASM build verified. Speech-to-speech, music generation, and audio
   separation are implemented but untested without weights.
 
