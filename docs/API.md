@@ -199,13 +199,17 @@ the WebSocket is the long-lived connection.
 `{"device":"alsa","has_alsa":true,"sample_rate":24000,"channels":1,"frame_ms":10,"target_latency_ms":50}`.
 Reports `null_device` when no audio backend is present.
 
+The JS and Python SDKs cover every endpoint above — `interrupt`,
+`audioDevices`, streaming infer, and the WebSocket stream — with
+no new dependencies (see SDKs below).
+
 ## SDKs
 
 | SDK | Path | Notes |
 | --- | --- | --- |
 | C | `sdk/c/sando_audio.h` | All 26 `sando_*` exports. Example: `examples/c/converse.c` |
-| JS/TS | `sdk/js/sando.mjs` | `SandoClient` (fetch, Node 18+). Example: `examples/js/talk.mjs` |
-| Python | `sdk/python/sando.py` | `SandoClient` (urllib, stdlib only). Example: `examples/python/talk.py` |
+| JS/TS | `sdk/js/sando.mjs` | `SandoClient` (fetch, Node 18+). New-endpoint coverage: `interrupt`, `audioDevices`, `inferAsrStreaming` + `readNdjson`, `inferTtsStreaming`, `connectStream` (global WebSocket). Example: `examples/js/talk.mjs` |
+| Python | `sdk/python/sando.py` | `SandoClient` (urllib, stdlib only). New-endpoint coverage: `interrupt`, `audio_devices`, `stream_asr_events` / `infer_asr_streaming`, `infer_tts_streaming`, `SandoStream` (minimal raw-socket WebSocket, stdlib only). Example: `examples/python/talk.py` |
 | Zig | `src/root.zig` (`sando` module) | Example: `examples/zig/` (own `build.zig`, links the library the same way the repo's tests do) |
 
 Rust/Go: **not shipped** — neither toolchain exists on this VM

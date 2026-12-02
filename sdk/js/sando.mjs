@@ -63,9 +63,11 @@ export class SandoClient {
   }
 
   async rawRequest(method, path, body, contentType) {
+    const headers = this.headers(false);
+    if (contentType) headers["Content-Type"] = contentType;
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
-      headers: this.headers(false),
+      headers,
       body,
     });
     if (!res.ok) {
@@ -128,8 +130,22 @@ export class SandoClient {
   ask(id, text) {
     return this.request("POST", `/v1/conversation/${encodeURIComponent(id)}/ask`, { text });
   }
+  // Stop the turn in flight and flush the queued output audio.
+  // No body. Returns { id, interrupted: true, discarded: N }.
+  // Unknown id throws SandoError 404.
+  interrupt(id) {
+    return this.request("POST", `/v1/conversation/${encodeURIComponent(id)}/interrupt`);
+  }
   deleteConversation(id) {
     return this.request("DELETE", `/v1/conversation/${encodeURIComponent(id)}`);
+  }
+
+  // --- live audio (2026-12-02) ---
+  // What the server sees: { device, has_alsa, sample_rate,
+  // channels, frame_ms, target_latency_ms }. "null_device" when
+  // the server has no audio backend.
+  audioDevices() {
+    return this.request("GET", "/v1/audio/devices");
   }
 
   // --- inference (Phase 2) ---
@@ -158,6 +174,110 @@ export class SandoClient {
       "application/json",
     );
     return res.arrayBuffer();
+  }
+
+  // --- streaming inference (2026-12-02) ---
+  // Streaming ASR: NDJSON lines ({type:"partial"|"vad"|"final"}).
+  // Returns the Response so the caller can read lines as they
+  // arrive; use readNdjson(response) to collect parsed events.
+  // Moonshine emits no partials, so the first event is the final
+  // transcript after the full inference time.
+  async inferAsrStreaming(wavBytes, language = "en") {
+    return this.rawRequest(
+      "POST",
+      `/v1/infer?task=asr&mode=streaming&language=${encodeURIComponent(language)}`,
+      wavBytes,
+      "audio/wav",
+    );
+  }
+  // Collect NDJSON lines from a streaming response into parsed
+  // events. For live reading, use the Response body directly.
+  async readNdjson(response) {
+    const text = await response.text();
+    const events = [];
+    for (const line of text.split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        events.push(JSON.parse(t));
+      } catch {
+        // Skip a truncated trailing line; the events before it
+        // are complete.
+      }
+    }
+    return events;
+  }
+  // Streaming TTS: raw PCM16 (s16le, 24 kHz mono) streamed per
+  // chunk. Returns an ArrayBuffer of samples. Qwen3-TTS is a
+  // final-result backend, so the audio arrives as one block.
+  async inferTtsStreaming(text, language = "en") {
+    const res = await this.rawRequest(
+      "POST",
+      `/v1/infer?task=tts&mode=streaming&language=${encodeURIComponent(language)}`,
+      JSON.stringify({ text }),
+      "application/json",
+    );
+    return res.arrayBuffer();
+  }
+
+  // --- full-duplex WebSocket (2026-12-02) ---
+  // Global WebSocket (browsers, Node 21+). Server messages:
+  // {type:"ready",conversation_id}, {type:"partial"|"final",text},
+  // {type:"reply",...}, {type:"interrupted",discarded},
+  // {type:"error",message}; binary frames are s16 PCM (24 kHz
+  // mono, 10 ms = 480 bytes). The client sends binary PCM audio
+  // and JSON controls. Auth: a browser WebSocket cannot set an
+  // Authorization header, so this works when the server runs in
+  // open dev mode (no SANDO_API_KEY). In Node, when the client
+  // was constructed with an apiKey, the key is sent on the
+  // upgrade when the runtime supports WebSocket headers.
+  connectStream({ onJson, onAudio, onClose, onError } = {}) {
+    const url = this.baseUrl.replace(/^http/, "ws") + "/v1/stream";
+    let ws;
+    if (this.apiKey && typeof process !== "undefined") {
+      try {
+        ws = new WebSocket(url, { headers: { Authorization: `Bearer ${this.apiKey}` } });
+      } catch {
+        ws = new WebSocket(url);
+      }
+    } else {
+      ws = new WebSocket(url);
+    }
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        try {
+          if (onJson) onJson(JSON.parse(ev.data));
+        } catch {
+          if (onError) onError(new Error("unparsable server message"));
+        }
+      } else if (onAudio) {
+        onAudio(new Int16Array(ev.data));
+      }
+    };
+    if (onClose) ws.onclose = () => onClose();
+    if (onError) ws.onerror = (ev) => onError(ev);
+    return {
+      ws,
+      // pcm: Int16Array / ArrayBuffer / Uint8Array, s16le 24 kHz mono.
+      sendAudio(pcm) {
+        ws.send(pcm);
+      },
+      sendText(text) {
+        ws.send(JSON.stringify({ type: "text", text }));
+      },
+      interrupt() {
+        ws.send(JSON.stringify({ type: "interrupt" }));
+      },
+      close() {
+        try {
+          ws.send(JSON.stringify({ type: "close" }));
+        } catch {
+          // Already closing; fall through to close().
+        }
+        ws.close();
+      },
+    };
   }
 
   // --- ModelHub (Phase 5) ---
