@@ -205,6 +205,12 @@ pub const LiveAudio = struct {
     /// the input ring was full (backpressure, never a block).
     frames_dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     xruns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Jitter watermark for playback (Feature 6): the output ring
+    /// must hold this many frames before the playback thread
+    /// starts (or resumes after an underrun). Default 3 frames =
+    /// 30 ms at 10 ms/frame — inside the plan's 20–40 ms window.
+    /// Set before startPlayback; 0 means 1 (no added latency).
+    jitter_watermark_frames: usize = 3,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -320,6 +326,13 @@ pub const LiveAudio = struct {
         }
     }
 
+    /// The jitter buffer is full enough to start (or resume)
+    /// playback: at least `jitter_watermark_frames` queued. The
+    /// ring length is an atomic read — no lock is taken.
+    fn watermarkReady(self: *LiveAudio) bool {
+        return self.output_ring.len() >= @max(1, self.jitter_watermark_frames);
+    }
+
     fn playbackLoop(self: *LiveAudio) void {
         if (self.kind == .alsa) {
             var pcm = AlsaPcm.open(false) catch {
@@ -328,10 +341,23 @@ pub const LiveAudio = struct {
             };
             defer pcm.close();
             var s16: [frame_len]i16 = undefined;
+            var playing = false;
             while (!self.stop.load(.acquire)) {
+                if (!playing) {
+                    // Jitter buffer (Feature 6): do not start until
+                    // the watermark is met, so bursty TTS delivery
+                    // does not stutter the first frames. Silence
+                    // keeps the device fed while waiting.
+                    if (!self.watermarkReady()) {
+                        @memset(s16[0..], 0);
+                        _ = pcm.writeFrames(&s16) catch break;
+                        continue;
+                    }
+                    playing = true;
+                }
                 const frame = self.output_ring.tryPop() orelse {
-                    // Nothing queued: play silence for this frame
-                    // so the stream keeps flowing (no underrun).
+                    // Underrun mid-stream: re-arm the watermark.
+                    playing = false;
                     @memset(s16[0..], 0);
                     _ = pcm.writeFrames(&s16) catch break;
                     continue;
@@ -355,8 +381,16 @@ pub const LiveAudio = struct {
 
     /// Null device: discard frames at real-time pace.
     fn playbackNullLoop(self: *LiveAudio) void {
+        var playing = false;
         while (!self.stop.load(.acquire)) {
+            if (!playing and !self.watermarkReady()) {
+                std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
+                continue;
+            }
+            playing = true;
             const frame = self.output_ring.tryPop() orelse {
+                // Underrun mid-stream: re-arm the watermark.
+                playing = false;
                 std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
                 continue;
             };
@@ -553,6 +587,43 @@ test "pushAudioToRing chunks samples into frames the playback thread drains" {
     try std.testing.expectEqual(@as(u64, 5), live.frames_played.load(.acquire));
     try std.testing.expectEqual(@as(usize, 8), pool.available());
     live.stopAll();
+}
+
+test "playback waits for the jitter watermark before draining" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var pool = try memory.FramePool.init(alloc, 16, frame_len);
+    defer pool.deinit(alloc);
+    var in_ring = try memory.BoundedQueue(*memory.Frame).init(alloc, io, 16);
+    defer in_ring.deinit(alloc);
+    var out_ring = try memory.BoundedQueue(*memory.Frame).init(alloc, io, 16);
+    defer out_ring.deinit(alloc);
+    var live = LiveAudio.init(alloc, io, &in_ring, &out_ring, &pool);
+    live.kind = .null_device;
+    // The default watermark is 3 frames (30 ms): one queued frame
+    // must NOT start playback — the thread waits for the buffer
+    // to fill so bursty delivery does not stutter the first frames.
+    try live.startPlayback();
+    // Defer the stop: if an assertion below fails, the playback
+    // thread must still be joined — a leaked thread keeps using
+    // this test's pool and rings after they are freed.
+    defer live.stopAll();
+    var one: [frame_len]f32 = undefined;
+    @memset(&one, 0.25);
+    _ = try pushAudioToRing(io, &pool, &out_ring, &one);
+    std.Io.sleep(io, .fromMilliseconds(150), .awake) catch {};
+    try std.testing.expectEqual(@as(u64, 0), live.frames_played.load(.acquire));
+    // Two more frames meet the watermark: playback starts and
+    // drains all three.
+    var two: [2 * frame_len]f32 = undefined;
+    @memset(&two, 0.25);
+    _ = try pushAudioToRing(io, &pool, &out_ring, &two);
+    var waited: usize = 0;
+    while (live.frames_played.load(.acquire) < 3 and waited < 200) {
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        waited += 1;
+    }
+    try std.testing.expectEqual(@as(u64, 3), live.frames_played.load(.acquire));
 }
 
 test "alsa loopback: played tone comes back through the mic" {

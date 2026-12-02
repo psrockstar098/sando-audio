@@ -375,6 +375,88 @@ test "engine init from the example config" {
     try std.testing.expectEqualStrings("qwen3-tts-0.6b", engine.last_error_model.?);
 }
 
+/// Pipeline test context: the producer and consumer threads share
+/// one Engine. The test thread itself is the third leg (the
+/// downlink I/O thread): it pops the output ring and releases each
+/// frame to the pool.
+const PipelineCtx = struct {
+    eng: *Engine,
+    frames: usize,
+};
+
+fn pipelineProducer(ctx: *PipelineCtx) void {
+    const eng = ctx.eng;
+    var i: usize = 0;
+    while (i < ctx.frames) : (i += 1) {
+        // The pool holds 64 frames; the consumer and the test
+        // thread release them steadily, so this spin is short.
+        // It cannot block: a capture thread must never wait on a
+        // full pool, and this producer is a test stand-in for one.
+        var frame: ?*memory.Frame = null;
+        while (frame == null) {
+            frame = eng.pool.acquire();
+            if (frame == null) std.Io.sleep(eng.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        const f = frame.?;
+        f.len = eng.frameLen();
+        f.seq = i;
+        eng.input_ring.push(f) catch unreachable;
+    }
+}
+
+fn pipelineConsumer(ctx: *PipelineCtx) void {
+    const eng = ctx.eng;
+    var i: usize = 0;
+    while (i < ctx.frames) : (i += 1) {
+        const f = eng.input_ring.pop() orelse unreachable;
+        eng.output_ring.push(f) catch unreachable;
+    }
+}
+
+test "pipeline: 1000 frames through pool, rings, and back across two threads" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "qwen3-tts-0.6b"
+        \\kind = "tts"
+        \\file = "models/qwen3-tts-0.6b-q8_0.gguf"
+        \\voice = "liberian-voice-01"
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    var eng = try Engine.init(alloc, io, cfg);
+    defer eng.deinit();
+    try std.testing.expectEqual(@as(usize, default_frame_pool_size), eng.pool.available());
+    var ctx = PipelineCtx{ .eng = &eng, .frames = 1000 };
+    const producer = try std.Thread.spawn(.{}, pipelineProducer, .{&ctx});
+    const consumer = try std.Thread.spawn(.{}, pipelineConsumer, .{&ctx});
+    // Downlink leg: pop the output ring in order and release each
+    // frame to the pool, exactly as the playback thread does.
+    var i: usize = 0;
+    while (i < ctx.frames) : (i += 1) {
+        const f = eng.output_ring.pop() orelse unreachable;
+        try std.testing.expectEqual(@as(u64, i), f.seq);
+        eng.pool.release(f);
+    }
+    producer.join();
+    consumer.join();
+    // Zero leaked frames: the pool is back to full capacity and
+    // both rings are empty. The hot path takes no allocator, so
+    // nothing in the 1,000-frame flow can allocate — the pool and
+    // rings are the only storage, both preallocated at init.
+    try std.testing.expectEqual(@as(usize, default_frame_pool_size), eng.pool.available());
+    try std.testing.expectEqual(@as(usize, 0), eng.input_ring.len());
+    try std.testing.expectEqual(@as(usize, 0), eng.output_ring.len());
+}
+
 test "reload accepts flag-only changes, refuses shape changes" {
     const alloc = std.testing.allocator;
     const cfg = try config.parse(alloc,

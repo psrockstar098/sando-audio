@@ -1480,6 +1480,18 @@ pub const Server = struct {
         self.sessions_mu.lockUncancelable(self.io);
         const session_count = self.sessions.count();
         self.sessions_mu.unlock(self.io);
+        // Feature 6: audio ring fill levels (0 when no engine).
+        // The lengths are atomic reads, safe to take here.
+        var input_len: usize = 0;
+        var input_cap: usize = 0;
+        var output_len: usize = 0;
+        var output_cap: usize = 0;
+        if (self.eng) |*eng| {
+            input_len = eng.input_ring.len();
+            input_cap = eng.input_ring.capacity();
+            output_len = eng.output_ring.len();
+            output_cap = eng.output_ring.capacity();
+        }
         return self.json(alloc, req, .ok, .{
             .uptime_ms = self.metrics.uptimeMs(now_ms),
             .total_requests = self.metrics.total_requests,
@@ -1488,6 +1500,12 @@ pub const Server = struct {
                 .count = self.metrics.asr_latency_count,
                 .p50_ms = if (pct) |p| p.p50 else null,
                 .p95_ms = if (pct) |p| p.p95 else null,
+            },
+            .rings = .{
+                .input_len = input_len,
+                .input_cap = input_cap,
+                .output_len = output_len,
+                .output_cap = output_cap,
             },
             .last_error = self.metrics.last_error,
             .routes = routes.items,
@@ -2190,6 +2208,43 @@ test "integration: malformed wav is 400, then a valid asr request still works" {
         defer alloc.free(r.body);
         try std.testing.expectEqual(@as(u16, 200), r.status);
     }
+}
+
+test "integration: metrics reports the audio ring fill levels" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // No model file needed: Engine.init only creates the pool and
+    // rings; nothing loads until the first inference.
+    const cfg = try config.parse(alloc,
+        \\[runtime]
+        \\mode = "realtime"
+        \\sample_rate = 24000
+        \\channels = 1
+        \\[hardware]
+        \\backend = "auto"
+        \\[[models]]
+        \\name = "moonshine-small"
+        \\kind = "stt"
+        \\file = "models/moonshine-streaming-small-q8_0.gguf"
+        \\streaming = true
+        \\language = "en"
+        \\
+    );
+    const eng = try engine.Engine.init(alloc, io, cfg);
+    var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
+    defer server.deinit();
+    const port = server.boundPort();
+    const thread = try std.Thread.spawn(.{}, runServerThread, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+    const r = try testRequestRetry(alloc, io, port, "GET /v1/metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    defer alloc.free(r.body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"rings\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"input_len\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"input_cap\":64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"output_len\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"output_cap\":64") != null);
 }
 
 test "integration: health answers immediately while an asr request runs" {
