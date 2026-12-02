@@ -193,6 +193,14 @@ pub const LiveStream = struct {
     sample_rate: u32,
     /// Stream offset in samples (mono frames) pushed so far.
     pushed_samples: i64 = 0,
+    /// Frames per backend push. Default 80 ms; configureChunking
+    /// adopts the family's preferred chunk_samples when it has one.
+    chunk_samples: usize,
+    /// Pending audio (interleaved) not yet pushed: 10 ms frames
+    /// accumulate here until a whole chunk is ready (Fix 5).
+    pending: std.ArrayList(f32) = .empty,
+    /// Channels of the pending audio (0 = unset, first push sets it).
+    pending_channels: u8 = 0,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -206,41 +214,42 @@ pub const LiveStream = struct {
             .tts = tts,
             .tracker = vad.VadTracker.init(alloc, sample_rate),
             .sample_rate = sample_rate,
+            .chunk_samples = sample_rate * 80 / 1000,
         };
     }
 
     pub fn deinit(self: *LiveStream) void {
+        self.pending.deinit(self.alloc);
         self.tracker.deinit();
         self.* = undefined;
     }
 
-    pub fn bargeInCount(self: *const LiveStream) u64 {
-        return self.turn.barge_ins;
+    /// Adopt the ASR family's preferred chunk size when it has one.
+    /// Keeps the 80 ms default when the family specifies none
+    /// (chunk_samples <= 0) or the query fails.
+    pub fn configureChunking(self: *LiveStream) !void {
+        const policy = self.asr.streamPolicy() catch return;
+        if (policy.chunk_samples > 0) {
+            self.chunk_samples = @intCast(policy.chunk_samples);
+            try self.pending.ensureTotalCapacity(self.alloc, self.chunk_samples * 2);
+        }
     }
 
-    /// Push microphone audio. Feeds VAD activity into the tracker and
-    /// barges in (stops TTS output at once) when the user speaks over
-    /// the engine. Returns the drained events; the caller frees them.
-    pub fn pushMic(
-        self: *LiveStream,
-        samples: []const f32,
-        sample_rate: u32,
-        channels: u8,
-    ) ![]PumpedEvent {
-        var pump = StreamPump{ .session = self.asr };
-        const events = try pump.push(self.alloc, samples, sample_rate, channels, self.pushed_samples);
-        self.pushed_samples += @intCast(samples.len / @as(usize, channels));
-        errdefer {
-            for (events) |*ev| ev.deinit(self.alloc);
-            self.alloc.free(events);
-        }
+    fn pendingFrames(self: *const LiveStream) usize {
+        if (self.pending_channels == 0) return 0;
+        return self.pending.items.len / self.pending_channels;
+    }
+
+    /// Feed VAD activity from drained events into the tracker, and
+    /// barge in (stop TTS at once) when the user speaks over the
+    /// engine. Shared by pushMic, pushMicInto, and flush.
+    fn feedVad(self: *LiveStream, events: []const PumpedEvent) !void {
         for (events) |ev| {
             for (ev.vad) |act| {
                 const was_speaking = self.turn.isSpeaking();
                 try self.tracker.feed(act);
                 if (act.kind == .speech_start and was_speaking) {
                     if (self.turn.onSpeechStart()) {
-                        // Barge-in: stop TTS output immediately.
                         if (self.tts) |tts| {
                             tts.streamReset() catch {};
                         }
@@ -248,13 +257,93 @@ pub const LiveStream = struct {
                 }
             }
         }
-        return events;
     }
 
-    /// Non-allocating pushMic: same VAD tracking and barge-in as
-    /// pushMic, but events land in the caller's `out` slice with
-    /// payload copies in `scratch` (see StreamPump.pushInto). The
-    /// heap allocator is never touched on the steady-state path.
+    pub fn bargeInCount(self: *const LiveStream) u64 {
+        return self.turn.barge_ins;
+    }
+
+    /// Push microphone audio. 10 ms frames accumulate in `pending`
+    /// until a whole `chunk_samples` chunk is ready, then the chunk
+    /// is pushed to the backend (Fix 5) — the old code pushed every
+    /// 10 ms frame. Feeds VAD activity into the tracker and barges
+    /// in (stops TTS output at once) when the user speaks over the
+    /// engine. Returns the drained events; the caller frees them.
+    /// The tail (< one chunk) stays pending until flush().
+    pub fn pushMic(
+        self: *LiveStream,
+        samples: []const f32,
+        sample_rate: u32,
+        channels: u8,
+    ) ![]PumpedEvent {
+        var out: std.ArrayList(PumpedEvent) = .empty;
+        errdefer {
+            for (out.items) |*ev| ev.deinit(self.alloc);
+            out.deinit(self.alloc);
+        }
+        // A channel change mid-turn flushes the pending audio first
+        // so one chunk never mixes layouts.
+        if (self.pending.items.len > 0 and self.pending_channels != channels) {
+            try self.flushIntoOwned(&out);
+        }
+        self.pending_channels = channels;
+        try self.pending.appendSlice(self.alloc, samples);
+        var pump = StreamPump{ .session = self.asr };
+        while (self.pendingFrames() >= self.chunk_samples) {
+            const take = self.chunk_samples * @as(usize, channels);
+            const chunk = self.pending.items[0..take];
+            const events = try pump.push(self.alloc, chunk, sample_rate, channels, self.pushed_samples);
+            self.pushed_samples += @intCast(self.chunk_samples);
+            const remaining = self.pending.items.len - take;
+            @memmove(self.pending.items[0..remaining], self.pending.items[take..]);
+            self.pending.shrinkRetainingCapacity(remaining);
+            try out.appendSlice(self.alloc, events);
+            self.alloc.free(events);
+        }
+        try self.feedVad(out.items);
+        return out.toOwnedSlice(self.alloc);
+    }
+
+    /// Push the pending partial chunk (if any) to the backend. Call
+    /// at end-of-turn, before streamFinish, or the tail of the
+    /// audio never reaches the backend. Returns the drained events;
+    /// the caller frees them.
+    pub fn flush(self: *LiveStream) ![]PumpedEvent {
+        var out: std.ArrayList(PumpedEvent) = .empty;
+        errdefer {
+            for (out.items) |*ev| ev.deinit(self.alloc);
+            out.deinit(self.alloc);
+        }
+        try self.flushIntoOwned(&out);
+        try self.feedVad(out.items);
+        return out.toOwnedSlice(self.alloc);
+    }
+
+    /// Drain the pending partial chunk into `out` (owned events).
+    fn flushIntoOwned(self: *LiveStream, out: *std.ArrayList(PumpedEvent)) !void {
+        if (self.pending.items.len == 0) return;
+        var pump = StreamPump{ .session = self.asr };
+        const frames = self.pendingFrames();
+        const events = try pump.push(
+            self.alloc,
+            self.pending.items,
+            self.sample_rate,
+            self.pending_channels,
+            self.pushed_samples,
+        );
+        self.pushed_samples += @intCast(frames);
+        self.pending.clearRetainingCapacity();
+        try out.appendSlice(self.alloc, events);
+        self.alloc.free(events);
+    }
+
+    /// Non-allocating pushMic: same batching, VAD tracking, and
+    /// barge-in as pushMic, but events land in the caller's `out`
+    /// slice with payload copies in `scratch` (see
+    /// StreamPump.pushInto). The heap allocator is never touched
+    /// on the steady-state path. An error aborts the turn: do not
+    /// retry the same LiveStream after one (pending state is
+    /// undefined past an error, as with pushMic).
     pub fn pushMicInto(
         self: *LiveStream,
         alloc: std.mem.Allocator,
@@ -264,23 +353,52 @@ pub const LiveStream = struct {
         sample_rate: u32,
         channels: u8,
     ) !usize {
-        var pump = StreamPump{ .session = self.asr };
-        const n = try pump.pushInto(alloc, out, scratch, samples, sample_rate, channels, self.pushed_samples);
-        self.pushed_samples += @intCast(samples.len / @as(usize, channels));
-        for (out[0..n]) |ev| {
-            for (ev.vad) |act| {
-                const was_speaking = self.turn.isSpeaking();
-                try self.tracker.feed(act);
-                if (act.kind == .speech_start and was_speaking) {
-                    if (self.turn.onSpeechStart()) {
-                        // Barge-in: stop TTS output immediately.
-                        if (self.tts) |tts| {
-                            tts.streamReset() catch {};
-                        }
-                    }
-                }
-            }
+        var n: usize = 0;
+        if (self.pending.items.len > 0 and self.pending_channels != channels) {
+            n += try self.flushIntoArena(alloc, out[n..], scratch);
         }
+        self.pending_channels = channels;
+        try self.pending.appendSlice(self.alloc, samples);
+        var pump = StreamPump{ .session = self.asr };
+        while (self.pendingFrames() >= self.chunk_samples) {
+            const take = self.chunk_samples * @as(usize, channels);
+            const chunk = self.pending.items[0..take];
+            const m = try pump.pushInto(alloc, out[n..], scratch, chunk, sample_rate, channels, self.pushed_samples);
+            self.pushed_samples += @intCast(self.chunk_samples);
+            const remaining = self.pending.items.len - take;
+            @memmove(self.pending.items[0..remaining], self.pending.items[take..]);
+            self.pending.shrinkRetainingCapacity(remaining);
+            n += m;
+        }
+        try self.feedVad(out[0..n]);
+        return n;
+    }
+
+    /// Arena twin of flush(): push the pending partial chunk.
+    pub fn flushInto(
+        self: *LiveStream,
+        alloc: std.mem.Allocator,
+        out: []PumpedEvent,
+        scratch: *memory.AudioArena,
+    ) !usize {
+        const n = try self.flushIntoArena(alloc, out, scratch);
+        try self.feedVad(out[0..n]);
+        return n;
+    }
+
+    /// Drain the pending partial chunk into `out` (arena events).
+    fn flushIntoArena(
+        self: *LiveStream,
+        alloc: std.mem.Allocator,
+        out: []PumpedEvent,
+        scratch: *memory.AudioArena,
+    ) !usize {
+        if (self.pending.items.len == 0) return 0;
+        var pump = StreamPump{ .session = self.asr };
+        const frames = self.pendingFrames();
+        const n = try pump.pushInto(alloc, out, scratch, self.pending.items, self.sample_rate, self.pending_channels, self.pushed_samples);
+        self.pushed_samples += @intCast(frames);
+        self.pending.clearRetainingCapacity();
         return n;
     }
 
@@ -387,4 +505,74 @@ test "StreamPump.pushInto and LiveStream.pushMicInto allocate nothing from the h
         arena.reset();
         pushed += 240;
     }
+}
+
+test "LiveStream batches 10 ms pushes to chunk_samples and flushes the remainder" {
+    const alloc = std.testing.allocator;
+    if (!audiocpp.has_link) return error.SkipZigTest;
+    const path = "models/moonshine-streaming-small-q8_0.gguf";
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
+    var rt = try runtime.Runtime.init(alloc, std.testing.io);
+    defer rt.deinit();
+    try rt.loadModel("moonshine-small", path, null);
+    var session = try rt.createSession("moonshine-small", .asr, .streaming, null, 0, 1);
+    defer session.deinit(alloc);
+    try session.streamStart(alloc, null);
+
+    var live = LiveStream.init(alloc, &session, null, 24000);
+    defer live.deinit();
+    // The policy path: whatever Moonshine asks for, configureChunking adopts it.
+    try live.configureChunking();
+    try std.testing.expect(live.chunk_samples > 0);
+    // Deterministic batching: 20 ms chunks (480 frames at 24 kHz).
+    live.chunk_samples = 480;
+    var frame: [240]f32 = undefined; // one 10 ms frame
+    @memset(&frame, 0);
+
+    // One frame: nothing reaches the backend yet.
+    var evs = try live.pushMic(&frame, 24000, 1);
+    try std.testing.expectEqual(@as(i64, 0), live.pushed_samples);
+    try std.testing.expectEqual(@as(usize, 0), evs.len);
+    for (evs) |*ev| ev.deinit(alloc);
+    alloc.free(evs);
+    // Second frame completes the 20 ms chunk: it is pushed.
+    evs = try live.pushMic(&frame, 24000, 1);
+    try std.testing.expectEqual(@as(i64, 480), live.pushed_samples);
+    for (evs) |*ev| ev.deinit(alloc);
+    alloc.free(evs);
+    // One more frame stays pending; flush sends the remainder.
+    evs = try live.pushMic(&frame, 24000, 1);
+    try std.testing.expectEqual(@as(i64, 480), live.pushed_samples);
+    for (evs) |*ev| ev.deinit(alloc);
+    alloc.free(evs);
+    const flushed = try live.flush();
+    defer {
+        for (flushed) |*ev| ev.deinit(alloc);
+        alloc.free(flushed);
+    }
+    try std.testing.expectEqual(@as(i64, 720), live.pushed_samples);
+    // Flushing an empty pending buffer is a no-op.
+    const flushed2 = try live.flush();
+    defer alloc.free(flushed2);
+    try std.testing.expectEqual(@as(usize, 0), flushed2.len);
+    try std.testing.expectEqual(@as(i64, 720), live.pushed_samples);
+
+    // Same batching on the arena path (no heap allocation).
+    var arena = try memory.AudioArena.init(alloc, 1 << 16);
+    defer arena.deinit(alloc);
+    var out: [8]PumpedEvent = undefined;
+    const failing = std.testing.failing_allocator;
+    var n = try live.pushMicInto(failing, out[0..], &arena, &frame, 24000, 1);
+    try std.testing.expectEqual(@as(usize, 0), n);
+    try std.testing.expectEqual(@as(i64, 720), live.pushed_samples);
+    n = try live.pushMicInto(failing, out[0..], &arena, &frame, 24000, 1);
+    try std.testing.expectEqual(@as(i64, 1200), live.pushed_samples);
+    for (out[0..n]) |*ev| ev.deinit(arena.allocator());
+    arena.reset();
+    n = try live.pushMicInto(failing, out[0..], &arena, &frame, 24000, 1);
+    try std.testing.expectEqual(@as(i64, 1200), live.pushed_samples);
+    n = try live.flushInto(failing, out[0..], &arena);
+    try std.testing.expectEqual(@as(i64, 1440), live.pushed_samples);
+    for (out[0..n]) |*ev| ev.deinit(arena.allocator());
+    arena.reset();
 }

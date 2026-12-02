@@ -1038,13 +1038,42 @@ fn cmdRun(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: RunOp
             if (opts.mode == .streaming) {
                 try session.streamStart(alloc, null);
                 const frame_len = eng.frameLen();
+                // Batch 10 ms frames up to the family's preferred
+                // chunk size (Fix 5): the old code pushed every
+                // 10 ms frame. One batch buffer for the whole run.
+                const target_frames: usize = blk: {
+                    if (session.streamPolicy()) |p| {
+                        if (p.chunk_samples > 0) break :blk @intCast(p.chunk_samples);
+                    } else |_| {}
+                    break :blk wav.sample_rate * 80 / 1000; // 80 ms default
+                };
+                var batch = try alloc.alloc(f32, target_frames * @as(usize, wav.channels));
+                defer alloc.free(batch);
+                var batch_len: usize = 0; // interleaved samples in batch
+                var batch_start: i64 = 0; // stream offset (frames) of batch[0]
                 var offset: usize = 0;
                 while (offset < wav.samples.len) {
                     const end = @min(offset + frame_len * @as(usize, wav.channels), wav.samples.len);
                     const chunk = wav.samples[offset..end];
-                    const event = try session.streamPush(chunk, wav.sample_rate, wav.channels, @intCast(offset / @as(usize, wav.channels)));
-                    if (event) |ev| audiocpp.eventFree(ev);
+                    var at: usize = 0;
+                    while (at < chunk.len) {
+                        const take = @min(batch.len - batch_len, chunk.len - at);
+                        @memcpy(batch[batch_len .. batch_len + take], chunk[at .. at + take]);
+                        batch_len += take;
+                        at += take;
+                        if (batch_len == batch.len) {
+                            const event = try session.streamPush(batch[0..batch_len], wav.sample_rate, wav.channels, batch_start);
+                            if (event) |ev| audiocpp.eventFree(ev);
+                            batch_start += @intCast(batch_len / @as(usize, wav.channels));
+                            batch_len = 0;
+                        }
+                    }
                     offset = end;
+                }
+                // Flush the remainder (a partial final chunk).
+                if (batch_len > 0) {
+                    const event = try session.streamPush(batch[0..batch_len], wav.sample_rate, wav.channels, batch_start);
+                    if (event) |ev| audiocpp.eventFree(ev);
                 }
                 resp = try session.streamFinish();
             } else {
@@ -1118,6 +1147,8 @@ fn cmdStream(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: St
 
     var live = streaming.LiveStream.init(alloc, &session, null, wav.sample_rate);
     defer live.deinit();
+    // Adopt the family's preferred chunk size (Fix 5).
+    try live.configureChunking();
 
     const frame_len = eng.frameLen();
     var offset: usize = 0;
@@ -1130,16 +1161,18 @@ fn cmdStream(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: St
             for (events) |*ev| ev.deinit(alloc);
             alloc.free(events);
         }
-        for (events) |ev| {
-            for (ev.vad) |act| {
-                try out.print("vad: {s} @{d} ({d:.2})\n", .{ @tagName(act.kind), act.sample, act.probability });
-            }
-            if (ev.text) |t| {
-                partials += 1;
-                try out.print("partial: {s}\n", .{t});
-            }
-        }
+        try printPumpedEvents(out, events, &partials);
         offset = end;
+    }
+    // Flush the tail (< one chunk) so the last audio reaches the
+    // backend before streamFinish (Fix 5).
+    {
+        const events = try live.flush();
+        defer {
+            for (events) |*ev| ev.deinit(alloc);
+            alloc.free(events);
+        }
+        try printPumpedEvents(out, events, &partials);
     }
     var resp = try session.streamFinish();
     defer resp.deinit();
@@ -1155,6 +1188,21 @@ fn cmdStream(alloc: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, opts: St
     }
     try out.flush();
     return 0;
+}
+
+/// Print drained stream events (VAD activity + partials) for the
+/// `stream` subcommand. Shared by the per-frame loop and the
+/// end-of-turn flush.
+fn printPumpedEvents(out: *std.Io.Writer, events: []const streaming.PumpedEvent, partials: *usize) !void {
+    for (events) |ev| {
+        for (ev.vad) |act| {
+            try out.print("vad: {s} @{d} ({d:.2})\n", .{ @tagName(act.kind), act.sample, act.probability });
+        }
+        if (ev.text) |t| {
+            partials.* += 1;
+            try out.print("partial: {s}\n", .{t});
+        }
+    }
 }
 
 /// Energy VAD over a WAV file, labelled as a fallback — never
