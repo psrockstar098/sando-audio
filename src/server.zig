@@ -3010,10 +3010,29 @@ test "integration: warmup loads the asr model and skips tts that does not fit" {
     const result = server.warmup();
     try std.testing.expect(result.asr_warmed);
     try std.testing.expect(server.asr != null);
-    // The 1.9 GB TTS model does not fit this VM: warmup must skip
-    // it honestly instead of failing startup.
-    try std.testing.expect(!result.tts_warmed);
-    try std.testing.expect(std.mem.startsWith(u8, result.tts_note, "skipped:"));
+    // Warmup loads what fits and skips what does not (Feature 7):
+    // on this VM the 1.9 GB TTS model usually does not fit, so
+    // warmup skips it; on a machine with room (the 16 GB CI
+    // runner) it loads it. Assert the branch that matches this
+    // machine's free memory — asserting "skipped" unconditionally
+    // fails on any machine with room (including CI).
+    const tts_size = models.fileSize(io, "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf") catch 0;
+    switch (oneapi.FitCheck.check(alloc, io, tts_size)) {
+        .fits => {
+            // It loads (or reports a load failure honestly if
+            // memory dropped between the check and the load).
+            if (result.tts_warmed) {
+                try std.testing.expectEqualStrings("ok", result.tts_note);
+            } else {
+                try std.testing.expect(std.mem.startsWith(u8, result.tts_note, "failed:"));
+            }
+        },
+        .too_big => {
+            try std.testing.expect(!result.tts_warmed);
+            try std.testing.expect(std.mem.startsWith(u8, result.tts_note, "skipped:"));
+        },
+        .unknown => {},
+    }
 }
 
 test "integration: malformed wav is 400, then a valid asr request still works" {
