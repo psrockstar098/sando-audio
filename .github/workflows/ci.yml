@@ -98,11 +98,26 @@ jobs:
       # The whole audio.cpp source tree (~715 MB: 253 MB source +
       # 462 MB build) is deleted right after the copy, before the
       # models are downloaded — disk is the tight constraint.
-      - name: Vendor audio.cpp, reclaim disk
+      #
+      # The sapphirerapids variant is NOT vendored: the GitHub
+      # runner's CPU advertises AMX via CPUID, so ggml's loader
+      # picks libggml-cpu-sapphirerapids.so, but the hypervisor
+      # does not make AMX usable, so the CPU backend fails to
+      # initialize ("Failed to initialize CPU backend") and every
+      # session_create fails — 7 tests failed on run 47003078671
+      # (bee1a9f) while the zen4-picking run 46911410543 went
+      # green. ggml has no fallback to the next variant on init
+      # failure, so the broken variant must not be present. With
+      # it removed the loader picks cooperlake (AVX512 VNNI/BF16,
+      # no AMX), which initializes fine on this runner class.
+      # Local builds keep sapphirerapids — real Sapphire Rapids
+      # hardware runs it fine; only this runner class is broken.
+            - name: Vendor audio.cpp, reclaim disk
         run: |
           mkdir -p third-party/audiocpp/lib third-party/audiocpp/include
           cp -a audio.cpp/build/bin/*.so* third-party/audiocpp/lib/
           cp -a audio.cpp/include/. third-party/audiocpp/include/
+          rm -f third-party/audiocpp/lib/libggml-cpu-sapphirerapids.so*
           ls third-party/audiocpp/lib/
           ls third-party/audiocpp/include/
           rm -rf audio.cpp
