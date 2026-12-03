@@ -354,7 +354,17 @@ pub const Session = struct {
         const zm = try dupeZ(alloc, mode);
         defer alloc.free(zm);
         var handle: *SessionHandle = undefined;
-        try check(C.audiocpp_session_create(model.handle, zt.ptr, zm.ptr, if (backend_config) |*b| b else null, null, &handle));
+        const status = C.audiocpp_session_create(model.handle, zt.ptr, zm.ptr, if (backend_config) |*b| b else null, null, &handle);
+        if (status != 0) {
+            // Permanent diagnostic: a bare error from the C side says
+            // nothing about which call failed. CI run 47042827753
+            // failed ASR session creation with no usable detail in
+            // the log; the numeric status plus task/mode/threads is
+            // what distinguishes a bad model, a bad backend variant,
+            // and an out-of-memory failure. Prints only on failure.
+            std.debug.print("audiocpp: session_create failed status={d} task={s} mode={s} threads={d}\n", .{ status, task, mode, if (backend_config) |b| b.threads else 1 });
+        }
+        try check(status);
         return .{ .handle = handle };
     }
 
