@@ -116,7 +116,7 @@ jobs:
         run: |
           mkdir -p third-party/audiocpp/lib third-party/audiocpp/include
           cp -a audio.cpp/build/bin/*.so* third-party/audiocpp/lib/
-          cp -a audio.cpp/include/. third-party/audiocpp/include/
+    cp -a audio.cpp/include/. third-party/audiocpp/include/
           rm -f third-party/audiocpp/lib/libggml-cpu-sapphirerapids.so*
           ls third-party/audiocpp/lib/
           ls third-party/audiocpp/include/
