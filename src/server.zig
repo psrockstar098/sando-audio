@@ -3779,6 +3779,16 @@ fn wsReadFrame(reader: *std.Io.Reader, alloc: std.mem.Allocator) !WsFrame {
 /// test joins this thread before closing the stream (see below),
 /// so the watchdog never touches the stream after it is closed —
 /// shutdown on a closed fd would panic the same way.
+///
+/// The bound is 300 s, not 120 s: on a slow machine the full
+/// duplex turn (ASR model load + 6.4 s transcription + 1.9 GB
+/// TTS model load + 3-sentence synthesis) takes well over two
+/// minutes when TTS fits, and the watchdog starts at connect —
+/// before any of that work. With 120 s the socket was shut down
+/// mid-turn (EndOfStream in the reply wait) on this VM the first
+/// time TTS fit. The watchdog is only a safety valve against a
+/// hung server; the test sets `done` as soon as it finishes, so a
+/// passing run never waits it out.
 fn wsWatchdog(stream: *std.Io.net.Stream, io: std.Io, done: *std.atomic.Value(bool), seconds: u64) void {
     var waited: u64 = 0;
     while (waited < seconds) : (waited += 1) {
@@ -3849,7 +3859,7 @@ test "integration: websocket duplex streams asr and answers a text turn" {
     var stream = try addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     var done = std.atomic.Value(bool).init(false);
-    const watchdog = try std.Thread.spawn(.{}, wsWatchdog, .{ &stream, io, &done, 120 });
+    const watchdog = try std.Thread.spawn(.{}, wsWatchdog, .{ &stream, io, &done, 300 });
     // Join the watchdog before the stream is closed (defers run
     // LIFO: done, join, close): it must be dead before close runs,
     // or its shutdown could land on a closed fd and panic. Done is
@@ -3906,8 +3916,17 @@ test "integration: websocket duplex streams asr and answers a text turn" {
     var pong_before_reply = false;
     var audio_turn_reply: ?[]u8 = null;
     defer if (audio_turn_reply) |b| alloc.free(b);
+    // The reply arrives only after the turn's TTS audio has
+    // streamed (the downlink drains TTS before sending final +
+    // reply), and every 10 ms of audio is one binary frame — a
+    // ~2 s reply is already ~200 frames. A 200-frame cap expires
+    // before the reply on a machine where TTS fits (CI run
+    // 47017799511: the loop read 200 frames, all TTS audio, no
+    // reply yet). The 300 s watchdog above is the real time
+    // bound; this cap is only a safety valve against a runaway
+    // server, so it is generous.
     var frames: usize = 0;
-    while (frames < 200 and audio_turn_reply == null) : (frames += 1) {
+    while (frames < 5000 and audio_turn_reply == null) : (frames += 1) {
         const f = try wsReadFrame(&reader.interface, alloc);
         defer alloc.free(f.payload);
         switch (f.opcode) {
@@ -3934,8 +3953,12 @@ test "integration: websocket duplex streams asr and answers a text turn" {
     var text_reply: ?[]u8 = null;
     defer if (text_reply) |b| alloc.free(b);
     var binary_frames: usize = 0;
+    // Same 5000-frame bound as the audio turn above: the text
+    // turn's TTS audio streams before its reply too, and the same
+    // ~2 s of audio would exhaust a 200-frame cap on a machine
+    // where TTS fits.
     frames = 0;
-    while (frames < 200 and text_reply == null) : (frames += 1) {
+    while (frames < 5000 and text_reply == null) : (frames += 1) {
         const f = try wsReadFrame(&reader.interface, alloc);
         defer alloc.free(f.payload);
         switch (f.opcode) {
