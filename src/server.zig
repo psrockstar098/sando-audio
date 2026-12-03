@@ -3049,6 +3049,22 @@ test "integration: warmup loads the asr model and skips tts that does not fit" {
     const eng = try engine.Engine.init(alloc, io, cfg);
     var server = try Server.init(alloc, io, .{ .host = "127.0.0.1", .port = 0 }, eng, null);
     defer server.deinit();
+    // Measure free memory BEFORE warmup: warmup loads the ASR
+    // model first and then checks the TTS fit against what is
+    // left, so a check taken after warmup measures a different
+    // machine — one that already holds the TTS model when it
+    // loaded. Re-measuring after warmup says "too_big" exactly
+    // when warmup loaded TTS (the load itself ate the free
+    // memory), which failed this test at `!result.tts_warmed`
+    // whenever the machine had room. The ASR leg runs first, so
+    // the TTS leg sees free memory minus the ASR model: predict
+    // with the ASR size plus a margin for session overhead, and
+    // assert only the branch the pre-measurement decides. In
+    // between (the grey zone) either branch is legitimate —
+    // assert only that the note matches the outcome.
+    const asr_size = models.fileSize(io, "models/moonshine-streaming-small-q8_0.gguf") catch 0;
+    const tts_size = models.fileSize(io, "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf") catch 0;
+    const free_before = oneapi.memAvailableBytes(alloc, io);
     const result = server.warmup();
     try std.testing.expect(result.asr_warmed);
     try std.testing.expect(server.asr != null);
@@ -3058,9 +3074,18 @@ test "integration: warmup loads the asr model and skips tts that does not fit" {
     // runner) it loads it. Assert the branch that matches this
     // machine's free memory — asserting "skipped" unconditionally
     // fails on any machine with room (including CI).
-    const tts_size = models.fileSize(io, "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf") catch 0;
-    switch (oneapi.FitCheck.check(alloc, io, tts_size)) {
-        .fits => {
+    const FitExpect = enum { must_skip, must_fit, either };
+    const fit_expect: FitExpect = if (free_before) |free| blk: {
+        if (free < tts_size) break :blk .must_skip;
+        if (free > tts_size + asr_size + (512 << 20)) break :blk .must_fit;
+        break :blk .either;
+    } else .either;
+    switch (fit_expect) {
+        .must_skip => {
+            try std.testing.expect(!result.tts_warmed);
+            try std.testing.expect(std.mem.startsWith(u8, result.tts_note, "skipped:"));
+        },
+        .must_fit => {
             // It loads (or reports a load failure honestly if
             // memory dropped between the check and the load).
             if (result.tts_warmed) {
@@ -3069,11 +3094,13 @@ test "integration: warmup loads the asr model and skips tts that does not fit" {
                 try std.testing.expect(std.mem.startsWith(u8, result.tts_note, "failed:"));
             }
         },
-        .too_big => {
-            try std.testing.expect(!result.tts_warmed);
-            try std.testing.expect(std.mem.startsWith(u8, result.tts_note, "skipped:"));
+        .either => {
+            if (result.tts_warmed) {
+                try std.testing.expectEqualStrings("ok", result.tts_note);
+            } else {
+                try std.testing.expect(std.mem.startsWith(u8, result.tts_note, "skipped:") or std.mem.startsWith(u8, result.tts_note, "failed:"));
+            }
         },
-        .unknown => {},
     }
 }
 
@@ -3740,15 +3767,25 @@ fn wsReadFrame(reader: *std.Io.Reader, alloc: std.mem.Allocator) !WsFrame {
 
 /// Watchdog for the duplex test: if the server never answers, the
 /// test would block in a socket read forever. A detached thread
-/// closes the stream after `seconds` unless `done` is set, so the
-/// read fails and the test fails instead of hanging the suite.
+/// used to close the stream after `seconds` unless `done` is set —
+/// but closing a socket from another thread while a read is in
+/// flight (or about to start) makes the read fail with EBADF, and
+/// Zig 0.17's threaded IO panics on EBADF ("programmer bug caused
+/// syscall error: BADF"), crashing the whole suite instead of
+/// failing the test. So the watchdog shuts the socket down
+/// (SHUT_RDWR) instead: a blocked read returns EOF, the test
+/// fails normally, and the fd stays valid, so it can never be
+/// closed under a live reader or reused by another socket. The
+/// test joins this thread before closing the stream (see below),
+/// so the watchdog never touches the stream after it is closed —
+/// shutdown on a closed fd would panic the same way.
 fn wsWatchdog(stream: *std.Io.net.Stream, io: std.Io, done: *std.atomic.Value(bool), seconds: u64) void {
     var waited: u64 = 0;
     while (waited < seconds) : (waited += 1) {
         std.Io.sleep(io, .fromMilliseconds(1000), .awake) catch {};
         if (done.load(.acquire)) return;
     }
-    stream.close(io);
+    stream.shutdown(io, .both) catch {};
 }
 
 test "integration: websocket duplex streams asr and answers a text turn" {
@@ -3788,14 +3825,37 @@ test "integration: websocket duplex streams asr and answers a text turn" {
     defer thread.join();
     defer server.shutdown();
 
-    // Connect + handshake.
+    // Connect + handshake. The TTS audio leg depends on the model
+    // fitting this machine when the server checks it at connect
+    // time (handleStream loads ASR first, then checks the TTS fit):
+    // measure free memory BEFORE connecting. A check taken after
+    // the turns measures a machine that already holds the TTS
+    // model when it loaded, so it says "too_big" exactly when
+    // frames arrived — the same post-hoc race as the warmup test.
+    // The ASR leg runs first, so predict with the ASR size plus a
+    // margin for session overhead; in the grey zone either outcome
+    // is legitimate and nothing is asserted. A missing TTS file
+    // also asserts nothing (the turns themselves are still tested).
+    const tts_path = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf";
+    const tts_size = if (std.Io.Dir.cwd().statFile(io, tts_path, .{})) |st| st.size else |_| 0;
+    const asr_size = models.fileSize(io, asr_path) catch 0;
+    const TtsExpect = enum { must_stream, must_skip, either };
+    const tts_expect: TtsExpect = if (tts_size == 0) .either else if (oneapi.memAvailableBytes(alloc, io)) |free| blk: {
+        if (free < tts_size) break :blk .must_skip;
+        if (free > tts_size + asr_size + (512 << 20)) break :blk .must_stream;
+        break :blk .either;
+    } else .either;
     const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
     var stream = try addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     var done = std.atomic.Value(bool).init(false);
-    defer done.store(true, .release);
     const watchdog = try std.Thread.spawn(.{}, wsWatchdog, .{ &stream, io, &done, 120 });
-    watchdog.detach();
+    // Join the watchdog before the stream is closed (defers run
+    // LIFO: done, join, close): it must be dead before close runs,
+    // or its shutdown could land on a closed fd and panic. Done is
+    // set first so the join returns within a second.
+    defer watchdog.join();
+    defer done.store(true, .release);
     var rbuf: [8192]u8 = undefined;
     var wbuf: [8192]u8 = undefined;
     var reader = stream.reader(io, &rbuf);
@@ -3893,12 +3953,12 @@ test "integration: websocket duplex streams asr and answers a text turn" {
     // The TTS audio leg depends on the model fitting this machine:
     // on the VM it does not (no binary frames, tts unavailable);
     // on a machine with room it streams (binary frames arrive).
-    const tts_path = "models/qwen3-tts-12hz-0.6b-base-q8_0.gguf";
-    const tts_size = (std.Io.Dir.cwd().statFile(io, tts_path, .{}) catch return error.SkipZigTest).size;
-    switch (oneapi.FitCheck.check(alloc, io, tts_size)) {
-        .fits => try std.testing.expect(binary_frames > 0),
-        .too_big => try std.testing.expectEqual(@as(usize, 0), binary_frames),
-        .unknown => {},
+    // The expectation was measured before connecting (see above);
+    // a post-turn check would measure the loaded model instead.
+    switch (tts_expect) {
+        .must_stream => try std.testing.expect(binary_frames > 0),
+        .must_skip => try std.testing.expectEqual(@as(usize, 0), binary_frames),
+        .either => {},
     }
 
     // Interrupt the (idle) conversation: the control message acks.
