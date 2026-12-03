@@ -117,7 +117,19 @@ jobs:
           mkdir -p third-party/audiocpp/lib third-party/audiocpp/include
           cp -a audio.cpp/build/bin/*.so* third-party/audiocpp/lib/
           cp -a audio.cpp/include/. third-party/audiocpp/include/
-          rm -f third-party/audiocpp/lib/libggml-cpu-sapphirerapids.so*
+          # Keep ONLY the CPU variants that work on every runner:
+          # x64 (baseline) and haswell (AVX2, universal since 2013).
+          # The loader picks a variant by advertised CPU features,
+          # but the hypervisor's advertised features are not reliably
+          # usable: sapphirerapids failed at backend init (AMX), and
+          # zen4 failed at ASR session creation (run 47042827753,
+          # 236/244), while icelake passed 242/244 on another host —
+          # the pick varies by runner host, so the suite is only
+          # green when the loader cannot pick a bad variant. Every
+          # AVX512 / AMX variant is deleted outright; the loader
+          # falls back to haswell on every runner. Local builds keep
+          # all variants.
+          for v in alderlake cannonlake cascadelake cooperlake icelake ivybridge piledriver sandybridge skylakex sse42 sapphirerapids zen4; do rm -f third-party/audiocpp/lib/libggml-cpu-$v.so*; done
           ls third-party/audiocpp/lib/
           ls third-party/audiocpp/include/
           rm -rf audio.cpp
@@ -149,6 +161,18 @@ jobs:
         run: |
           ./zig-out/bin/sando-audio config validate config/sando.toml
           ./zig-out/bin/sando-audio models list
+
+      # The ggml CPU variant the loader picks depends on the runner
+      # host, and a bad pick has failed the suite twice with no
+      # usable detail in the log. Record the host CPU and the
+      # vendored variants on every run so a failure can be tied to
+      # the hardware it ran on.
+      - name: Host CPU probe
+        run: |
+          lscpu | head -25
+          grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -E "avx512|avx2|amx|vnni|bf16" | sort -u || true
+          free -h
+          ls third-party/audiocpp/lib/ | grep libggml-cpu
 
       # Run from the repo root: the tests read repo-relative files
       # (running the test binary from the wrong cwd fails 2 tests).
