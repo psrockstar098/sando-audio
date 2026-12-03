@@ -153,17 +153,34 @@ jobs:
       # Run from the repo root: the tests read repo-relative files
       # (running the test binary from the wrong cwd fails 2 tests).
       # `zig build test` runs the suite once through the build
-      # system; the test binary is then run directly, which is the
-      # authoritative check (a repeat `zig build test` on an
-      # unchanged tree is a cache no-op). The count is NOT
-      # hardcoded — any non-zero exit fails the job.
+      # system, but its --listen harness is unreliable here: it can
+      # print "failed command" with no failing test named and still
+      # exit 0, so the harness run is NOT the gate. The test binary
+      # is run directly below, which is the authoritative check.
+      # The binary is selected deterministically: the cache is wiped
+      # first (a stale binary from an older commit must never be
+      # re-run — run 47032863756 ran a 213-test binary from the
+      # streaming-build commit and failed the old duplex test at
+      # server.zig:3826 while the pushed code has 244 tests), then
+      # the newest binary by mtime is the one just built. A count
+      # guard fails the job loudly if the binary's test total does
+      # not match the source count, so a stale binary can never
+      # silently stand in for the suite again. Any non-zero exit
+      # fails the job.
       - name: Full test suite
         run: |
+          rm -rf .zig-cache
           zig build test -j4 -Dcpu=baseline
-          TEST_BIN=$(find .zig-cache/o -maxdepth 2 -type f -name test | head -n 1)
+          TEST_BIN=$(find .zig-cache/o -maxdepth 2 -type f -name test -printf '%T@ %p\n' | sort -n | tail -n 1 | cut -d' ' -f2-)
           echo "test binary: $TEST_BIN"
           test -n "$TEST_BIN"
-          "$TEST_BIN"
+          EXPECTED=$(grep -rh "^test " src/*.zig | wc -l)
+          echo "expected tests in source: $EXPECTED"
+          "$TEST_BIN" 2>&1 | tee /tmp/test-direct.log
+          test ${PIPESTATUS[0]} -eq 0
+          ACTUAL=$(grep -oE "[0-9]+/[0-9]+" /tmp/test-direct.log | tail -n 1 | cut -d/ -f2)
+          echo "tests run by binary: $ACTUAL"
+          test "$ACTUAL" = "$EXPECTED"
 
       # doctor prints (src/doctor.zig):
       #   audio.cpp: linked (abi 0x300, build 0.9.5, 17 tasks, 148 families)
