@@ -52,4 +52,20 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
+
+    // Live check for the HTTP + WebSocket client (src/client.zig).
+    // Needs a running server; exits non-zero on the first failure.
+    //   SANDO_URL=http://127.0.0.1:18099 ./zig-out/bin/zig-client-check
+    const check_mod = b.createModule(.{
+        .root_source_file = b.path("client_check.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    check_mod.addImport("sando", lib_mod);
+
+    const check_exe = b.addExecutable(.{
+        .name = "zig-client-check",
+        .root_module = check_mod,
+    });
+    b.installArtifact(check_exe);
 }

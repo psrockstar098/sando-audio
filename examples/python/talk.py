@@ -53,6 +53,52 @@ def main():
 
         metrics = sando.metrics()
         print("metrics: total_requests =", metrics["total_requests"])
+
+        # Live audio devices: what the server sees.
+        devices = sando.audio_devices()
+        print("audio devices:", devices["device"],
+              "(alsa=%s, %s Hz)" % (devices["has_alsa"], devices["sample_rate"]))
+
+        # Interrupt: stop a turn in flight (here the turn already
+        # finished, so nothing is discarded — still a live round-trip).
+        conv2 = sando.create_conversation("en-lr")
+        sando.ask(conv2["id"], "hello")
+        stopped = sando.interrupt(conv2["id"])
+        print("interrupt:", stopped["interrupted"], "discarded:", stopped["discarded"])
+        sando.delete_conversation(conv2["id"])
+        try:
+            sando.interrupt("does-not-exist-0123456789")
+        except SandoError as e:
+            print("interrupt unknown id: %s %s" % (e.status, e.code))
+
+        # Streaming ASR over the same tone fixture: NDJSON events.
+        events = sando.infer_asr_streaming(wav)
+        print("streaming asr events:", events)
+
+        # Streaming TTS (raw PCM16). Honest 503 when the model does
+        # not fit in RAM — same as the offline call above.
+        try:
+            pcm = sando.infer_tts_streaming("Hello, this is Sando speaking.")
+            print("streaming tts pcm bytes:", len(pcm))
+        except SandoError as e:
+            print("streaming tts: %s %s — %s" % (e.status, e.code, e.message))
+
+        # Full-duplex WebSocket: ready -> text -> final -> reply.
+        # Unlike a browser WebSocket, this CAN set the Authorization
+        # header, so it works with a keyed server too.
+        stream = sando.connect_stream()
+        try:
+            while True:
+                kind, payload = stream.recv_event()
+                if isinstance(payload, dict) and payload.get("type") == "ready":
+                    stream.send_text("hello over the wire")
+                if isinstance(payload, dict) and payload.get("type") == "reply":
+                    print("websocket reply:", payload["reply"])
+                    break
+                if kind == "close":
+                    break
+        finally:
+            stream.close()
     except SandoError as e:
         print("SandoError %s %s: %s" % (e.status, e.code, e.message), file=sys.stderr)
         print("Is the server running? Start it with: "

@@ -44,6 +44,7 @@ pub const languageforge = @import("languageforge.zig");
 pub const evaluate = @import("evaluate.zig");
 pub const oneapi = @import("oneapi.zig");
 pub const server = @import("server.zig");
+pub const client = @import("client.zig");
 
 pub const version = "0.5.0";
 pub const version_string = "sando-audio 0.5.0 (Phase 5: Developer Ecosystem, Production & Applications)";
@@ -82,4 +83,5 @@ test {
     _ = @import("evaluate.zig");
     _ = @import("oneapi.zig");
     _ = @import("server.zig");
+    _ = @import("client.zig");
 }

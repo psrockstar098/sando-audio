@@ -221,7 +221,7 @@ connection.
 `{"device":"alsa","has_alsa":true,"sample_rate":24000,"channels":1,"frame_ms":10,"target_latency_ms":50}`.
 Reports `null_device` when no audio backend is present.
 
-The JS and Python SDKs cover every endpoint above — `interrupt`,
+All four SDKs cover every endpoint above — `interrupt`,
 `audioDevices`, streaming infer, and the WebSocket stream — with
 no new dependencies (see SDKs below).
 
@@ -229,15 +229,25 @@ no new dependencies (see SDKs below).
 
 | SDK | Path | Notes |
 | --- | --- | --- |
-| C | `sdk/c/sando_audio.h` | All 26 `sando_*` exports. Example: `examples/c/converse.c` |
+| C | `sdk/c/sando_audio.h` (engine, 26 `sando_*` exports) + `sdk/c/sando_client.h` / `sdk/c/sando_client.c` (HTTP + WebSocket client, POSIX sockets only) | The engine API covers engine/version/config/inference/streaming/conversation/language in-process. The HTTP client covers every OneAPI endpoint, including `interrupt`, `audioDevices`, streaming ASR (chunked NDJSON) + streaming TTS (raw PCM), and a raw-socket WebSocket client (`sando_ws_*`, SHA-1 in-file). Only plain http://. Examples: `examples/c/converse.c` (engine), `examples/c/http_talk.c` (HTTP client, doubles as the live check) |
 | JS/TS | `sdk/js/sando.mjs` | `SandoClient` (fetch, Node 18+). New-endpoint coverage: `interrupt`, `audioDevices`, `inferAsrStreaming` + `readNdjson`, `inferTtsStreaming`, `connectStream` (global WebSocket). Example: `examples/js/talk.mjs` |
 | Python | `sdk/python/sando.py` | `SandoClient` (urllib, stdlib only). New-endpoint coverage: `interrupt`, `audio_devices`, `stream_asr_events` / `infer_asr_streaming`, `infer_tts_streaming`, `SandoStream` (minimal raw-socket WebSocket, stdlib only). Example: `examples/python/talk.py` |
-| Zig | `src/root.zig` (`sando` module) | Example: `examples/zig/` (own `build.zig`, links the library the same way the repo's tests do) |
+| Zig | `src/client.zig` (`sando.client`) | `Client` (std.http.Client) + `Stream` (raw-socket WebSocket: SHA-1 + base64 from the stdlib — Zig 0.17.1's http client has no WebSocket support). Every endpoint, including `interrupt`, `audioDevices`, streaming ASR (NDJSON via `NdjsonLines`) + streaming TTS, and the WebSocket. Only plain http://. Example + live check: `examples/zig/client_check.zig` |
+
+**Browser WebSocket auth (JS only):** a browser WebSocket cannot
+set an `Authorization` header, so `connectStream()` works in a
+browser only when the server runs in open dev mode (no
+`SANDO_API_KEY`). In Node, when the client was constructed with
+an apiKey, the key is sent on the upgrade when the runtime
+supports WebSocket headers. The C, Python, and Zig WebSocket
+clients are raw-socket clients and CAN set the header, so they
+work with a keyed server too.
 
 Rust/Go: **not shipped** — neither toolchain exists on this VM
-(`rustc`/`go` absent, verified 2026-11-15) and installing one is
-out of scope for this phase. The C header is the interop path for
-those languages today.
+(`rustc`/`go` absent, re-verified 2026-12-03) and writing them
+blind, without building and testing them here, would ship
+unverified code. The C header is the interop path for those
+languages today.
 
 ## Library, C API, plugins (Phases 1–4, unchanged by Phase 5)
 
@@ -247,9 +257,13 @@ module (`hardware`, `memory`, `config`, `audiocpp`, `runtime`,
 `bench`, `streaming`, `vad`, `audiosense`, `voicedna`, `cache`,
 `reflex`, `brain`, `conversation`, `language`, `vocabulary`,
 `pronunciation`, `adaptive_ear`, `languageforge`, `evaluate`,
-`oneapi`, `server`). The C API (`src/c_api.zig`, 26 exports, header
+`oneapi`, `server`, `client`). The C API (`src/c_api.zig`, 26 exports, header
 `sdk/c/sando_audio.h`) covers engine/version/config/inference/
-streaming/conversation/language. The plugin ABI (`src/plugin.zig`)
+streaming/conversation/language. The network half of the C SDK is
+separate: `sdk/c/sando_client.h` / `sando_client.c` is a standalone
+HTTP + WebSocket client (no `libsando.a` needed) covering every
+OneAPI endpoint. The Zig SDK's network half is `src/client.zig`
+(`sando.client`). The plugin ABI (`src/plugin.zig`)
 loads `.so` descriptors; `examples/plugins/` has the passthrough
 sample.
 
