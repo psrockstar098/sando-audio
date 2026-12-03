@@ -112,11 +112,11 @@ jobs:
       # no AMX), which initializes fine on this runner class.
       # Local builds keep sapphirerapids — real Sapphire Rapids
       # hardware runs it fine; only this runner class is broken.
-            - name: Vendor audio.cpp, reclaim disk
+      - name: Vendor audio.cpp, reclaim disk
         run: |
           mkdir -p third-party/audiocpp/lib third-party/audiocpp/include
           cp -a audio.cpp/build/bin/*.so* third-party/audiocpp/lib/
-    cp -a audio.cpp/include/. third-party/audiocpp/include/
+          cp -a audio.cpp/include/. third-party/audiocpp/include/
           rm -f third-party/audiocpp/lib/libggml-cpu-sapphirerapids.so*
           ls third-party/audiocpp/lib/
           ls third-party/audiocpp/include/
