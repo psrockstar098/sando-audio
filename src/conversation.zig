@@ -537,13 +537,18 @@ pub const Conversation = struct {
     /// (Fix 1). Used when a turn is cancelled: the queued audio is
     /// stale and must not speak after the interruption. The
     /// sentence in flight (if any) finishes; it is counted by the
-    /// worker when it completes.
+    /// worker when it completes. Broadcasts after clearing: a
+    /// producer blocked on the full queue, or a drainTts parked
+    /// on the non-empty queue, must wake and re-check — otherwise
+    /// the cleared queue strands them (lost wakeup; see the
+    /// worker's exit paths below).
     fn discardTtsQueue(self: *Conversation) void {
         self.tts_mu.lockUncancelable(self.io);
         defer self.tts_mu.unlock(self.io);
         self.turn_skipped += @intCast(self.tts_queue.items.len);
         for (self.tts_queue.items) |s| self.alloc.free(s);
         self.tts_queue.clearRetainingCapacity();
+        self.tts_cond.broadcast(self.io);
     }
 
     /// True when the turn was cancelled (barge-in or server
@@ -564,12 +569,18 @@ pub const Conversation = struct {
 
     /// The TTS worker: dequeue sentences and speak them, one at a
     /// time, until stop is set. Speaking happens outside the lock;
-    /// only the queue and the busy flag are guarded.
+    /// only the queue and the busy flag are guarded. Every exit
+    /// path broadcasts before returning: a drainTts parked on the
+    /// queue (or a producer blocked on it while full) must wake
+    /// when the queue is cleared, or the turn hangs on a lost
+    /// wakeup — the worker is the only thread that can signal
+    /// after it clears the queue, and once it returns nobody can.
     fn ttsWorkerLoop(self: *Conversation) void {
         while (true) {
             self.tts_mu.lockUncancelable(self.io);
             while (self.tts_queue.items.len == 0 and !self.tts_stop.load(.acquire)) {
                 self.tts_cond.wait(self.io, &self.tts_mu) catch {
+                    self.tts_cond.broadcast(self.io);
                     self.tts_mu.unlock(self.io);
                     return;
                 };
@@ -580,6 +591,7 @@ pub const Conversation = struct {
                 self.turn_skipped += @intCast(self.tts_queue.items.len);
                 for (self.tts_queue.items) |s| self.alloc.free(s);
                 self.tts_queue.clearRetainingCapacity();
+                self.tts_cond.broadcast(self.io);
                 self.tts_mu.unlock(self.io);
                 return;
             }
@@ -592,6 +604,7 @@ pub const Conversation = struct {
                 self.turn_skipped += @intCast(self.tts_queue.items.len);
                 for (self.tts_queue.items) |s| self.alloc.free(s);
                 self.tts_queue.clearRetainingCapacity();
+                self.tts_cond.broadcast(self.io);
                 self.tts_mu.unlock(self.io);
                 return;
             }
@@ -1539,6 +1552,78 @@ test "cancel stops the tts worker from speaking further sentences" {
     try std.testing.expectEqual(@as(usize, 1), timing.tts_count);
     try std.testing.expectEqual(@as(u32, 1), result.sentences_spoken);
     try std.testing.expectEqual(@as(u32, 2), result.sentences_skipped);
+}
+
+test "drainTts returns after the worker drops a cancelled queue" {
+    // Regression: the worker's cancel exit cleared the queue
+    // without broadcasting, so a drainTts parked on the non-empty
+    // queue never woke (lost wakeup) and the turn hung. Drives the
+    // worker directly: one sentence speaking (slow delivery),
+    // one queued behind it, cancel set mid-sentence, then
+    // drainTts — it must return once the worker drops the queue.
+    // The hang was timing-dependent (who re-acquires the mutex
+    // first after the sentence-done broadcast), so run this test
+    // in a loop when checking for the flake.
+    const alloc = std.testing.allocator;
+    const Timing = struct {
+        io: std.Io,
+        started: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        tts_count: usize = 0,
+    };
+    var timing = Timing{ .io = std.testing.io };
+    const nowNs = struct {
+        fn f(io: std.Io) i64 {
+            const ts = std.Io.Clock.Timestamp.now(io, .awake);
+            return @intCast(ts.raw.nanoseconds);
+        }
+    }.f;
+    // Slow TTS delivery: 200 ms of work per sentence.
+    const SlowTts = struct {
+        fn deliver(ctx: *anyopaque, sentence: []const u8, samples: []const f32, sample_rate: u32, channels: u8) anyerror!void {
+            _ = sentence;
+            _ = samples;
+            _ = sample_rate;
+            _ = channels;
+            const t: *Timing = @ptrCast(@alignCast(ctx));
+            _ = t.started.fetchAdd(1, .release);
+            const start = nowNs(t.io);
+            while (nowNs(t.io) - start < 200 * std.time.ns_per_ms) {
+                std.atomic.spinLoopHint();
+            }
+            t.tts_count += 1;
+        }
+    };
+    var smart_cache = cache.SmartCache.init(alloc, std.testing.io, 1 << 20);
+    defer smart_cache.deinit();
+    const samples = [_]f32{ 0.1, 0.2, 0.3 };
+    try smart_cache.putTts("v1", "en", "conversation", "Hey!", &samples, 24000, 1);
+    try smart_cache.putTts("v1", "en", "conversation", "Good to hear you.", &samples, 24000, 1);
+
+    var mock = brain.MockBrain{};
+    var conv = try Conversation.init(alloc, std.testing.io, mock.asBrain(), "v1", "en");
+    defer conv.deinit();
+    conv.cache = &smart_cache;
+    conv.on_tts_audio = SlowTts.deliver;
+    conv.tts_audio_ctx = &timing;
+    conv.startTtsWorker();
+    defer conv.stopTtsWorker();
+    try conv.enqueueSentence("Hey!");
+    // Wait until the worker is inside the first delivery — only
+    // then is the second sentence guaranteed to be the queued one
+    // the cancel drops, rather than both being dropped unseen.
+    while (timing.started.load(.acquire) == 0) {
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try conv.enqueueSentence("Good to hear you.");
+    // Cancel while the first sentence is still speaking.
+    conv.cancel_requested.store(true, .release);
+    // Must return: the worker finishes "Hey!", sees the cancel,
+    // drops "Good to hear you." (skipped) and broadcasts; without
+    // the broadcast this parks forever on the cleared queue.
+    conv.drainTts();
+    try std.testing.expectEqual(@as(usize, 1), timing.tts_count);
+    try std.testing.expectEqual(@as(u32, 1), conv.turn_spoken);
+    try std.testing.expectEqual(@as(u32, 1), conv.turn_skipped);
 }
 
 test "sentence chunker tail stays bounded even on a 70 KiB run without a boundary" {
